@@ -245,6 +245,7 @@ class CreateMemberSerializer(serializers.Serializer):
                 first_name=validated_data['first_name'],
                 last_name=validated_data['last_name'],
                 phone_number=validated_data.get('phone_number') or None,
+                role=User.Role.MEMBER,
                 is_admin_approved=True,
                 is_active=False  # Members don't login
             )
@@ -266,12 +267,13 @@ class CreateMemberSerializer(serializers.Serializer):
             )
             return profile
 
-        except Exception as e:
-            # Log the actual error for debugging
+        except serializers.ValidationError:
+            raise
+        except Exception:
             import logging
             logger = logging.getLogger(__name__)
-            logger.error(f"Error creating member: {str(e)}", exc_info=True)
-            raise serializers.ValidationError(f"Failed to create member: {str(e)}")
+            logger.exception("Error creating member")
+            raise serializers.ValidationError("Failed to create member.")
 
 
 class UpdateMemberSerializer(serializers.Serializer):
@@ -356,8 +358,10 @@ class UpdateMemberSerializer(serializers.Serializer):
 
             return instance
 
-        except Exception as e:
+        except serializers.ValidationError:
+            raise
+        except Exception:
             import logging
             logger = logging.getLogger(__name__)
-            logger.error(f"Error updating member: {str(e)}", exc_info=True)
-            raise serializers.ValidationError(f"Failed to update member: {str(e)}")
+            logger.exception("Error updating member")
+            raise serializers.ValidationError("Failed to update member.")

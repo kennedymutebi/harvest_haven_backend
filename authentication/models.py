@@ -10,7 +10,18 @@ import uuid
 
 class User(AbstractUser):
     """Custom User model for Harvest Haven Sacco"""
-    
+
+    class Role(models.TextChoices):
+        ADMIN = 'admin', 'Admin'
+        MEMBER = 'member', 'Member'
+
+    role = models.CharField(
+        max_length=16,
+        choices=Role.choices,
+        default=Role.MEMBER,
+        db_index=True,
+    )
+
     # ✅ FIXED: Email is unique but nullable (for members who don't login)
     email = models.EmailField(unique=True, blank=True, null=True)
     
@@ -42,13 +53,19 @@ class User(AbstractUser):
     def __str__(self):
         return self.email or self.username or self.phone_number
     
+    def is_admin(self):
+        """Check if user has administrator privileges via explicit role or staff flags."""
+        return self.role == self.Role.ADMIN or self.is_staff or self.is_superuser
+
     def can_login(self):
-        """Check if user can login (only admins need to login)"""
-        return self.is_admin_approved and self.is_active and self.email is not None
-    
+        """Check if user can login based on explicit role (never email-is-None)."""
+        if self.is_admin():
+            return self.is_admin_approved and self.is_active and self.has_usable_password()
+        return self.is_member() and self.is_active and self.has_usable_password()
+
     def is_member(self):
-        """Check if user is a member (has profile but no email)"""
-        return hasattr(self, 'profile') and self.email is None
+        """Check if user is a SACCO member using the explicit role field."""
+        return self.role == self.Role.MEMBER
 
 
 class Collector(models.Model):
@@ -118,7 +135,15 @@ class MemberProfile(models.Model):
     national_id = models.CharField(max_length=20, blank=True, null=True)
     emergency_contact_name = models.CharField(max_length=100, blank=True, null=True)
     emergency_contact_phone = models.CharField(max_length=15, blank=True, null=True)
-    
+
+    # Mobile app preferences & activation state
+    avatar_id = models.CharField(max_length=32, default='preset_green')
+    preferred_language = models.CharField(max_length=20, default='English')
+    mobile_activated_at = models.DateTimeField(null=True, blank=True)
+    activation_failed_attempts = models.PositiveIntegerField(default=0)
+    activation_failed_window_start = models.DateTimeField(null=True, blank=True)
+    activation_locked_at = models.DateTimeField(null=True, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     
@@ -145,28 +170,42 @@ class MemberProfile(models.Model):
 
 
 class OTPToken(models.Model):
-    """OTP for login verification"""
+    """OTP for login, mobile activation, or password reset verification"""
     
     OTP_TYPE_CHOICES = [
         ('email', 'Email'),
         ('sms', 'SMS'),
+        ('admin_issued', 'Admin Issued'),
+    ]
+
+    PURPOSE_CHOICES = [
+        ('login', 'Login'),
+        ('password_reset', 'Password Reset'),
+        ('activation', 'Activation'),
     ]
     
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='otp_tokens')
-    otp = models.CharField(max_length=6)
-    otp_type = models.CharField(max_length=10, choices=OTP_TYPE_CHOICES, default='email')
+    otp = models.CharField(max_length=128)
+    otp_type = models.CharField(max_length=16, choices=OTP_TYPE_CHOICES, default='admin_issued')
+    purpose = models.CharField(max_length=20, choices=PURPOSE_CHOICES, default='password_reset', db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
     expires_at = models.DateTimeField()
     is_used = models.BooleanField(default=False)
     attempts = models.IntegerField(default=0)
-    max_attempts = models.IntegerField(default=3)
+    max_attempts = models.IntegerField(default=5)
     
     class Meta:
         db_table = 'otp_tokens'
         ordering = ['-created_at']
+        indexes = [
+            models.Index(
+                fields=['user', 'purpose', 'is_used', 'expires_at'],
+                name='otp_user_purp_used_exp_idx',
+            ),
+        ]
     
     def __str__(self):
-        return f"OTP for {self.user.email} - {self.otp}"
+        return f"OTP({self.purpose}) for user #{self.user_id}"
     
     def is_valid(self):
         """Check if OTP is still valid"""
@@ -176,10 +215,12 @@ class OTPToken(models.Model):
     
     @staticmethod
     def generate_otp():
-        """Generate a random 6-digit OTP"""
+        """Generate a cryptographically secure 6-digit OTP via secrets."""
         from django.conf import settings
+        from auth_domain.policies import generate_otp_code
+
         otp_length = getattr(settings, 'OTP_LENGTH', 6)
-        return ''.join(random.choices(string.digits, k=otp_length))
+        return generate_otp_code(otp_length)
     
     def save(self, *args, **kwargs):
         if not self.otp:
@@ -217,8 +258,9 @@ class PendingApproval(models.Model):
     
     @staticmethod
     def generate_approval_token():
-        """Generate a random approval token"""
-        return ''.join(random.choices(string.ascii_letters + string.digits, k=32))
+        """Generate a cryptographically secure approval token."""
+        from auth_domain.policies import generate_approval_token
+        return generate_approval_token()
     
     def save(self, *args, **kwargs):
         if not self.approval_token:
@@ -227,10 +269,16 @@ class PendingApproval(models.Model):
 
 
 class PasswordResetToken(models.Model):
-    """Token for password reset via email link"""
-    
+    """Single-use password reset token, strictly scoped by channel."""
+
+    CHANNEL_CHOICES = [
+        ('admin_email', 'Admin Email'),
+        ('mobile_sms', 'Mobile SMS'),
+    ]
+
     user       = models.ForeignKey(User, on_delete=models.CASCADE, related_name='reset_tokens')
     token      = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    channel    = models.CharField(max_length=16, choices=CHANNEL_CHOICES, default='admin_email', db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
     is_used    = models.BooleanField(default=False)
 
@@ -243,3 +291,84 @@ class PasswordResetToken(models.Model):
 
     def __str__(self):
         return f"ResetToken({self.user.email})"
+
+
+class AdminCodeAuditLog(models.Model):
+    """Append-only audit record for every admin-issued activation or reset code.
+
+    NEVER stores the issued code itself (neither plain nor hashed).
+    """
+
+    PURPOSE_CHOICES = [
+        ('activation', 'Activation'),
+        ('password_reset', 'Password Reset'),
+    ]
+
+    member = models.ForeignKey(
+        MemberProfile,
+        on_delete=models.CASCADE,
+        related_name='code_audit_logs',
+    )
+    purpose = models.CharField(max_length=20, choices=PURPOSE_CHOICES)
+    issued_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='issued_code_audit_logs',
+    )
+    issued_at = models.DateTimeField(default=timezone.now, db_index=True)
+    expires_at = models.DateTimeField()
+
+    class Meta:
+        db_table = 'admin_code_audit_logs'
+        ordering = ['-issued_at', '-id']
+        indexes = [
+            models.Index(
+                fields=['member', 'issued_at'],
+                name='code_audit_member_time_idx',
+            ),
+        ]
+
+    def __str__(self):
+        return f"CodeAudit({self.purpose}) for {self.member.membership_id}"
+
+
+class PasswordResetRequest(models.Model):
+    """Member-initiated request asking a SACCO admin for an in-person reset code."""
+
+    STATUS_CHOICES = [
+        ('open', 'Open'),
+        ('closed', 'Closed'),
+    ]
+
+    member = models.ForeignKey(
+        MemberProfile,
+        on_delete=models.CASCADE,
+        related_name='reset_requests',
+    )
+    status = models.CharField(
+        max_length=16, choices=STATUS_CHOICES, default='open', db_index=True
+    )
+    requested_at = models.DateTimeField(default=timezone.now)
+    closed_at = models.DateTimeField(null=True, blank=True)
+    closed_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='closed_reset_requests',
+    )
+
+    class Meta:
+        db_table = 'password_reset_requests'
+        ordering = ['-requested_at', '-id']
+        indexes = [
+            models.Index(
+                fields=['member', 'status'],
+                name='reset_req_member_status_idx',
+            ),
+        ]
+
+    def __str__(self):
+        return f"ResetRequest({self.member.membership_id}, {self.status})"

@@ -11,9 +11,11 @@ from django.db.models.functions import Coalesce
 
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAdminUser, IsAuthenticated
+from rest_framework.throttling import ScopedRateThrottle
 
 from django.shortcuts import get_object_or_404
 from .models import User, MemberProfile, PendingApproval, PasswordResetToken, Collector
+from .permissions import IsAdminRole
 from .serializers import (
     SignUpSerializer, LoginSerializer, UserSerializer,
     ChangePasswordSerializer, PasswordResetRequestSerializer, PasswordResetConfirmSerializer,
@@ -53,69 +55,67 @@ class SignUpView(generics.CreateAPIView):
 
 
 class ApproveUserView(APIView):
-    """Admin approval endpoint"""
+    """Admin approval endpoint (POST only, staff admins only)."""
 
-    permission_classes = [AllowAny]  # Replace with IsAdminUser in production
+    permission_classes = [IsAuthenticated, IsAdminUser]
 
-    def get(self, request, token):
-        action = request.GET.get('action', 'approve')
+    def post(self, request, token):
+        from auth_domain.entities import ApprovalStatus
+        from auth_domain.use_cases import (
+            ApprovalNotFoundError,
+            InvalidApprovalActionError,
+            PermissionDeniedError,
+            ProcessApprovalUseCase,
+        )
+        from .infrastructure import DjangoApprovalRepository, to_user_auth_record
+
+        action_name = request.data.get('action', 'approve')
+        reason = request.data.get('reason')
+        actor = to_user_auth_record(request.user)
 
         try:
-            approval = PendingApproval.objects.get(approval_token=token, status='pending')
-            user = approval.user
+            with transaction.atomic():
+                result = ProcessApprovalUseCase(DjangoApprovalRepository()).execute(
+                    actor=actor,
+                    token=token,
+                    action=action_name,
+                    reason=reason,
+                )
+        except PermissionDeniedError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_403_FORBIDDEN)
+        except InvalidApprovalActionError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        except ApprovalNotFoundError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_404_NOT_FOUND)
 
-            if action == 'approve':
-                user.is_admin_approved = True
-                user.save()
+        target_user = User.objects.get(pk=result.user_id)
+        if result.new_status == ApprovalStatus.APPROVED:
+            try:
+                send_approval_status_email(target_user, approved=True)
+            except Exception as exc:
+                print(f"Failed to send approval email: {exc}")
 
-                approval.status = 'approved'
-                approval.reviewed_at = timezone.now()
-                approval.reviewed_by = request.GET.get('admin_email', 'admin')
-                approval.save()
-
-                try:
-                    send_approval_status_email(user, approved=True)
-                except Exception as e:
-                    print(f"Failed to send approval email: {e}")
-
-                return Response({
-                    'message': f'User {user.get_full_name()} has been approved successfully!',
-                    'user': UserSerializer(user).data
-                }, status=status.HTTP_200_OK)
-
-            elif action == 'reject':
-                reason = request.GET.get('reason', 'Your registration did not meet our requirements.')
-
-                approval.status = 'rejected'
-                approval.reviewed_at = timezone.now()
-                approval.reviewed_by = request.GET.get('admin_email', 'admin')
-                approval.rejection_reason = reason
-                approval.save()
-
-                try:
-                    send_approval_status_email(user, approved=False, reason=reason)
-                except Exception as e:
-                    print(f"Failed to send rejection email: {e}")
-
-                return Response({
-                    'message': f'User {user.get_full_name()} has been rejected.',
-                }, status=status.HTTP_200_OK)
-
-            else:
-                return Response({
-                    'error': 'Invalid action. Use "approve" or "reject".'
-                }, status=status.HTTP_400_BAD_REQUEST)
-
-        except PendingApproval.DoesNotExist:
             return Response({
-                'error': 'Invalid or already processed approval token.'
-            }, status=status.HTTP_404_NOT_FOUND)
+                'message': f'User {result.user_full_name} has been approved successfully!',
+                'user': UserSerializer(target_user).data,
+            }, status=status.HTTP_200_OK)
+
+        try:
+            send_approval_status_email(target_user, approved=False, reason=result.rejection_reason)
+        except Exception as exc:
+            print(f"Failed to send rejection email: {exc}")
+
+        return Response({
+            'message': f'User {result.user_full_name} has been rejected.',
+        }, status=status.HTTP_200_OK)
 
 
 class LoginView(APIView):
     """User login endpoint - email + password, returns JWT tokens directly"""
 
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'login'
     serializer_class = LoginSerializer
 
     def post(self, request):
@@ -138,15 +138,15 @@ class LogoutView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
-        try:
-            refresh_token = request.data.get('refresh_token')
-            if refresh_token:
-                token = RefreshToken(refresh_token)
-                token.blacklist()
+        from auth_domain.use_cases import InvalidRefreshTokenError, LogoutUserUseCase
+        from .infrastructure import SimpleJwtBlacklistRepository
 
+        refresh_token = request.data.get('refresh') or request.data.get('refresh_token')
+        try:
+            LogoutUserUseCase(SimpleJwtBlacklistRepository()).execute(refresh_token)
             logout(request)
             return Response({'message': 'Logout successful'}, status=status.HTTP_200_OK)
-        except Exception:
+        except InvalidRefreshTokenError:
             return Response({'error': 'Invalid token'}, status=status.HTTP_400_BAD_REQUEST)
 
 
@@ -175,6 +175,8 @@ class ChangePasswordView(APIView):
 class PasswordResetRequestView(APIView):
     """Step 1 — User submits email, receives reset link"""
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'password_reset'
 
     def post(self, request):
         serializer = PasswordResetRequestSerializer(data=request.data)
@@ -184,19 +186,21 @@ class PasswordResetRequestView(APIView):
 
         try:
             user = User.objects.get(email=email)
+            if user.is_admin():
+                # Invalidate all previous unused admin email reset tokens
+                PasswordResetToken.objects.filter(
+                    user=user, channel='admin_email', is_used=False
+                ).update(is_used=True)
 
-            # Invalidate all previous unused tokens
-            PasswordResetToken.objects.filter(
-                user=user, is_used=False
-            ).update(is_used=True)
+                # Create fresh admin email reset token
+                reset_token = PasswordResetToken.objects.create(
+                    user=user, channel='admin_email'
+                )
 
-            # Create fresh token
-            reset_token = PasswordResetToken.objects.create(user=user)
-
-            try:
-                send_password_reset_email(user, reset_token)
-            except Exception as e:
-                print(f"Failed to send reset email: {e}")
+                try:
+                    send_password_reset_email(user, reset_token)
+                except Exception as e:
+                    print(f"Failed to send reset email: {e}")
 
         except User.DoesNotExist:
             pass  # Silent — never reveal whether email exists
@@ -211,6 +215,8 @@ class PasswordResetRequestView(APIView):
 class PasswordResetConfirmView(APIView):
     """Step 2 — User submits token + new password from the email link"""
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'password_reset'
 
     def post(self, request):
         serializer = PasswordResetConfirmSerializer(data=request.data)
@@ -221,7 +227,8 @@ class PasswordResetConfirmView(APIView):
 
         try:
             reset_token = PasswordResetToken.objects.select_related('user').get(
-                token=token_value
+                token=token_value,
+                channel='admin_email',
             )
         except PasswordResetToken.DoesNotExist:
             return Response(
@@ -229,7 +236,7 @@ class PasswordResetConfirmView(APIView):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        if not reset_token.is_valid():
+        if not reset_token.is_valid() or not reset_token.user.is_admin():
             return Response(
                 {'error': 'This reset link has expired or already been used.'},
                 status=status.HTTP_400_BAD_REQUEST
@@ -267,15 +274,15 @@ class CollectorViewSet(viewsets.ModelViewSet):
     has no members), and move members between collectors.
     """
  
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
     serializer_class = CollectorSerializer
  
     def get_permissions(self):
-        # Destructive / bulk actions: staff only. Everything else keeps
-        # the permissions you already had.
+        # Destructive / bulk actions: staff only. All other collector admin
+        # endpoints require an authenticated admin role.
         if self.action in ('destroy', 'reassign_members'):
             return [IsAuthenticated(), IsAdminUser()]
-        return super().get_permissions()
+        return [IsAuthenticated(), IsAdminRole()]
  
     def get_queryset(self):
         # Subquery instead of a reverse-relation Count, so this works

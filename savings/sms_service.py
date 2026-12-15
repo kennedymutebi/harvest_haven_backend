@@ -85,10 +85,11 @@ class SMSService:
             (True, success_message) or (False, error_message)
         """
         if not getattr(settings, 'SMS_ENABLED', True):
-            logger.info(f"SMS disabled. Would send to {phone_number}: {message[:50]}...")
+            logger.info("SMS disabled; suppressed outbound SMS (%d chars)", len(message))
             return True, "SMS disabled in settings"
 
-        if getattr(settings, 'DEBUG', False):
+        sms_backend = getattr(settings, 'SMS_BACKEND', 'fake').strip().lower()
+        if sms_backend != 'egosms':
             return SMSService._mock_send(phone_number, message)
 
         normalized = SMSService._normalize_phone_number(phone_number)

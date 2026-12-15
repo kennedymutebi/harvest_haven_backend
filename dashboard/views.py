@@ -1,6 +1,7 @@
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
+from authentication.permissions import IsAdminRole
 from django.db.models import Sum, Count
 from django.db.models.functions import TruncDay, TruncMonth
 from django.utils import timezone
@@ -13,7 +14,7 @@ from savings_domain.profit_service import MemberProfitCalculator
 class DashboardView(APIView):
     """Main dashboard statistics"""
     
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
     
     def get(self, request):
         # Get active cycle
@@ -76,7 +77,7 @@ class DashboardView(APIView):
 class SavingsTrendView(APIView):
     """Savings and profit trend by MONTH (last 7 months)"""
     
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
     
     def get(self, request):
         # Get data for last 7 months
@@ -112,7 +113,7 @@ class SavingsTrendView(APIView):
 class WeeklyDepositView(APIView):
     """DAILY deposit activity for current week"""
     
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
     
     def get(self, request):
         active_cycle = SavingsCycle.objects.filter(status='active').first()
@@ -155,7 +156,7 @@ class WeeklyDepositView(APIView):
 class RecentTransactionsView(APIView):
     """Recent transactions list (last 10) - MATCHED TO YOUR MODEL"""
     
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
     
     def get(self, request):
         active_cycle = SavingsCycle.objects.filter(status='active').first()
@@ -188,7 +189,7 @@ class RecentTransactionsView(APIView):
 class TopSaversView(APIView):
     """Top 5 savers leaderboard - MATCHED TO YOUR MODEL"""
     
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
     
     def get(self, request):
         active_cycle = SavingsCycle.objects.filter(status='active').first()

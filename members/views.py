@@ -1,12 +1,23 @@
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
+from rest_framework.exceptions import APIException
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.pagination import PageNumberPagination
 from django.db.models import Q
 from django.db import transaction
+from django.conf import settings
 from django.core.cache import cache
+from django.http import Http404
+from drf_spectacular.utils import OpenApiExample, extend_schema
 from authentication.models import MemberProfile
+from authentication.permissions import IsAdminRole
+from harvest_haven.schema_serializers import (
+    AdminActivationCodeResponseDocSerializer,
+    AdminResetCodeResponseDocSerializer,
+    DetailErrorDocSerializer,
+    OpenResetRequestListResponseDocSerializer,
+)
 from .serializers import (
     MemberListSerializer, MemberDetailSerializer,
     CreateMemberSerializer, UpdateMemberSerializer
@@ -30,9 +41,17 @@ class MemberPagination(PageNumberPagination):
 class MemberViewSet(viewsets.ModelViewSet):
     """API for managing members"""
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
     queryset = MemberProfile.objects.select_related('user').all()
     pagination_class = MemberPagination
+
+    def initial(self, request, *args, **kwargs):
+        if (
+            self.action in ('issue_activation_code', 'issue_reset_code', 'reset_requests')
+            and not getattr(settings, 'MOBILE_AUTH_ENABLED', False)
+        ):
+            raise Http404()
+        super().initial(request, *args, **kwargs)
 
     def get_serializer_class(self):
         if self.action == 'list':
@@ -101,10 +120,12 @@ class MemberViewSet(viewsets.ModelViewSet):
             cache.set(cache_key, data, timeout=60)
 
             return Response(data)
-        except Exception as e:
-            logger.error(f"Error listing members: {str(e)}", exc_info=True)
+        except (APIException, Http404):
+            raise
+        except Exception:
+            logger.exception("Error listing members")
             return Response(
-                {'error': f'Failed to fetch members: {str(e)}'},
+                {'error': 'Failed to fetch members.'},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
@@ -114,10 +135,12 @@ class MemberViewSet(viewsets.ModelViewSet):
             member = self.get_object()
             serializer = self.get_serializer(member)
             return Response(serializer.data)
-        except Exception as e:
-            logger.error(f"Error retrieving member {pk}: {str(e)}", exc_info=True)
+        except (APIException, Http404):
+            raise
+        except Exception:
+            logger.exception("Error retrieving member %s", pk)
             return Response(
-                {'error': f'Failed to retrieve member: {str(e)}'},
+                {'error': 'Failed to retrieve member.'},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
@@ -160,10 +183,12 @@ class MemberViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_201_CREATED
             )
 
-        except Exception as e:
-            logger.error(f"Error creating member: {str(e)}", exc_info=True)
+        except (APIException, Http404):
+            raise
+        except Exception:
+            logger.exception("Error creating member")
             return Response(
-                {'error': f'Failed to create member: {str(e)}'},
+                {'error': 'Failed to create member.'},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
@@ -187,10 +212,12 @@ class MemberViewSet(viewsets.ModelViewSet):
 
             return Response(MemberDetailSerializer(profile).data)
 
-        except Exception as e:
-            logger.error(f"Error updating member {pk}: {str(e)}", exc_info=True)
+        except (APIException, Http404):
+            raise
+        except Exception:
+            logger.exception("Error updating member %s", pk)
             return Response(
-                {'error': f'Failed to update member: {str(e)}'},
+                {'error': 'Failed to update member.'},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
@@ -214,10 +241,12 @@ class MemberViewSet(viewsets.ModelViewSet):
 
             return Response(MemberDetailSerializer(profile).data)
 
-        except Exception as e:
-            logger.error(f"Error partially updating member {pk}: {str(e)}", exc_info=True)
+        except (APIException, Http404):
+            raise
+        except Exception:
+            logger.exception("Error partially updating member %s", pk)
             return Response(
-                {'error': f'Failed to update member: {str(e)}'},
+                {'error': 'Failed to update member.'},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
@@ -243,10 +272,12 @@ class MemberViewSet(viewsets.ModelViewSet):
 
             return Response(status=status.HTTP_204_NO_CONTENT)
 
-        except Exception as e:
-            logger.error(f"Error deleting member {pk}: {str(e)}", exc_info=True)
+        except (APIException, Http404):
+            raise
+        except Exception:
+            logger.exception("Error deleting member %s", pk)
             return Response(
-                {'error': f'Failed to delete member: {str(e)}'},
+                {'error': 'Failed to delete member.'},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
@@ -268,9 +299,206 @@ class MemberViewSet(viewsets.ModelViewSet):
             serializer = SavingsEntrySerializer(entries, many=True)
             return Response(serializer.data)
 
-        except Exception as e:
-            logger.error(f"Error fetching savings for member {pk}: {str(e)}", exc_info=True)
+        except (APIException, Http404):
+            raise
+        except Exception:
+            logger.exception("Error fetching savings for member %s", pk)
             return Response(
-                {'error': f'Failed to fetch savings: {str(e)}'},
+                {'error': 'Failed to fetch savings.'},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
+
+    @extend_schema(
+        tags=['Admin Member Codes'],
+        summary='Issue a one-time 6-digit activation code for an un-activated member',
+        request=None,
+        responses={
+            200: AdminActivationCodeResponseDocSerializer,
+            400: DetailErrorDocSerializer,
+            403: DetailErrorDocSerializer,
+            429: DetailErrorDocSerializer,
+        },
+        examples=[
+            OpenApiExample(
+                'Issued activation code',
+                value={
+                    'membership_id': 'MEM001',
+                    'activation_code': '482910',
+                    'expires_at': '2026-12-14T10:00:00+00:00',
+                },
+                response_only=True,
+                status_codes=['200'],
+            ),
+        ],
+    )
+    @action(detail=True, methods=['post'], url_path='issue-activation-code')
+    def issue_activation_code(self, request, pk=None):
+        """POST /api/members/{id}/issue-activation-code/
+
+        Issues a one-time 6-digit activation code for an un-activated member.
+        Stored hashed; returned once to the admin and NEVER logged.
+        """
+        from auth_domain.use_cases import (
+            ActivationError,
+            IssueAdminActivationCodeUseCase,
+            MemberNotFoundError,
+            PermissionDeniedError,
+            RateLimitExceededError,
+        )
+        from authentication.infrastructure import (
+            DjangoMemberAuthRepository,
+            DjangoOtpResetRepository,
+            to_user_auth_record,
+        )
+
+        member = self.get_object()
+        try:
+            with transaction.atomic():
+                issued = IssueAdminActivationCodeUseCase(
+                    member_repo=DjangoMemberAuthRepository(lock_for_update=True),
+                    otp_repo=DjangoOtpResetRepository(lock_for_update=True),
+                    max_codes_per_day=getattr(
+                        settings, 'ADMIN_MAX_CODES_PER_MEMBER_PER_DAY', 10
+                    ),
+                ).execute(
+                    actor=to_user_auth_record(request.user),
+                    member_profile_id=member.pk,
+                )
+        except PermissionDeniedError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_403_FORBIDDEN)
+        except MemberNotFoundError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_404_NOT_FOUND)
+        except RateLimitExceededError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+        except ActivationError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(
+            {
+                'membership_id': issued.membership_id,
+                'activation_code': issued.code,
+                'expires_at': issued.expires_at.isoformat(),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        tags=['Admin Member Codes'],
+        summary='Issue a one-time 6-digit password reset code for an activated member',
+        request=None,
+        responses={
+            200: AdminResetCodeResponseDocSerializer,
+            400: DetailErrorDocSerializer,
+            403: DetailErrorDocSerializer,
+            429: DetailErrorDocSerializer,
+        },
+        examples=[
+            OpenApiExample(
+                'Issued reset code',
+                value={
+                    'membership_id': 'MEM001',
+                    'reset_code': '739204',
+                    'expires_at': '2026-12-13T12:00:00+00:00',
+                },
+                response_only=True,
+                status_codes=['200'],
+            ),
+        ],
+    )
+    @action(detail=True, methods=['post'], url_path='issue-reset-code')
+    def issue_reset_code(self, request, pk=None):
+        """POST /api/members/{id}/issue-reset-code/
+
+        Issues a one-time 6-digit password reset code for an activated member
+        (default 2-hour expiry, max 5 attempts, closes open reset requests).
+        Stored hashed; returned once to the admin and NEVER logged.
+        """
+        from auth_domain.use_cases import (
+            ActivationError,
+            IssueAdminResetCodeUseCase,
+            MemberNotFoundError,
+            PermissionDeniedError,
+            RateLimitExceededError,
+        )
+        from authentication.infrastructure import (
+            DjangoMemberAuthRepository,
+            DjangoOtpResetRepository,
+            to_user_auth_record,
+        )
+
+        member = self.get_object()
+        try:
+            with transaction.atomic():
+                issued = IssueAdminResetCodeUseCase(
+                    member_repo=DjangoMemberAuthRepository(lock_for_update=True),
+                    otp_repo=DjangoOtpResetRepository(lock_for_update=True),
+                    expiry_hours=getattr(settings, 'ADMIN_RESET_CODE_EXPIRY_HOURS', 2),
+                    max_codes_per_day=getattr(
+                        settings, 'ADMIN_MAX_CODES_PER_MEMBER_PER_DAY', 10
+                    ),
+                ).execute(
+                    actor=to_user_auth_record(request.user),
+                    member_profile_id=member.pk,
+                )
+        except PermissionDeniedError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_403_FORBIDDEN)
+        except MemberNotFoundError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_404_NOT_FOUND)
+        except RateLimitExceededError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+        except ActivationError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(
+            {
+                'membership_id': issued.membership_id,
+                'reset_code': issued.code,
+                'expires_at': issued.expires_at.isoformat(),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        tags=['Admin Member Codes'],
+        summary='List open member password-reset requests',
+        responses={
+            200: OpenResetRequestListResponseDocSerializer,
+            403: DetailErrorDocSerializer,
+        },
+    )
+    @action(detail=False, methods=['get'], url_path='reset-requests')
+    def reset_requests(self, request):
+        """GET /api/members/reset-requests/
+
+        Returns open member password-reset requests awaiting an admin-issued code.
+        """
+        from auth_domain.use_cases import (
+            ListOpenResetRequestsUseCase,
+            PermissionDeniedError,
+        )
+        from authentication.infrastructure import (
+            DjangoOtpResetRepository,
+            to_user_auth_record,
+        )
+
+        try:
+            items = ListOpenResetRequestsUseCase(
+                otp_repo=DjangoOtpResetRepository(),
+            ).execute(actor=to_user_auth_record(request.user))
+        except PermissionDeniedError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_403_FORBIDDEN)
+
+        results = [
+            {
+                'id': item.request_id,
+                'member_id': item.member_id,
+                'membership_id': item.membership_id,
+                'member_name': item.member_name,
+                'requested_at': item.requested_at.isoformat(),
+            }
+            for item in items
+        ]
+        return Response(
+            {'count': len(results), 'results': results},
+            status=status.HTTP_200_OK,
+        )

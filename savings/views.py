@@ -5,6 +5,7 @@ from .infrastructure import get_balances_for_members
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
+from authentication.permissions import IsAdminRole
 from django.db.models import Sum, Q
 from django.http import HttpResponse
 from .infrastructure import get_balances_for_members
@@ -26,6 +27,10 @@ from .exports import (
     build_all_collectors_export,
 )
 from .sms_service import SMSService
+from notifications.infrastructure import (
+    safe_notify_deposit_recorded,
+    safe_notify_withdrawal_recorded,
+)
 from .pdf_exports import (
     build_cycle_pdf,
     build_member_statement_pdf,
@@ -44,7 +49,7 @@ logger = logging.getLogger(__name__)
 class SavingsEntryViewSet(viewsets.ModelViewSet):
     """API for managing savings entries"""
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
     queryset = SavingsEntry.objects.select_related('member', 'cycle').all()
 
     def get_serializer_class(self):
@@ -103,6 +108,12 @@ class SavingsEntryViewSet(viewsets.ModelViewSet):
                 logger.error(f"SMS exception for savings {entry.id}: {str(e)}")
         else:
             logger.info(f"SMS skipped for savings entry {entry.id} (send_sms=false)")
+
+        safe_notify_deposit_recorded(
+            member_profile_id=entry.member_id,
+            amount=entry.amount,
+            entry_date=entry.date,
+        )
 
         return Response(
             SavingsEntrySerializer(entry).data,
@@ -177,7 +188,7 @@ class LateSavingsEntryView(APIView):
     active cycle's totals entirely, since cycle scoping already does that.
     """
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
 
     def post(self, request):
         serializer = CreateSavingsEntrySerializer(data=request.data)
@@ -196,13 +207,19 @@ class LateSavingsEntryView(APIView):
         except Exception as e:
             logger.warning(f"Cache invalidation failed: {str(e)}")
 
+        safe_notify_deposit_recorded(
+            member_profile_id=entry.member_id,
+            amount=entry.amount,
+            entry_date=entry.date,
+        )
+
         return Response(SavingsEntrySerializer(entry).data, status=status.HTTP_201_CREATED)
 
 
 class MemberSearchView(APIView):
     """GET /api/members/search/?q=<name, membership id, or phone>"""
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
 
     def get(self, request):
         query = request.GET.get('q', '').strip()
@@ -236,7 +253,7 @@ class MemberSearchView(APIView):
 
 
 class CollectorSavingsSummaryView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
 
     def get(self, request, collector_id):
         try:
@@ -343,7 +360,7 @@ class CollectorSavingsSummaryView(APIView):
 class SavingsCycleViewSet(viewsets.ModelViewSet):
     """ViewSet for managing savings cycles"""
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
     queryset = SavingsCycle.objects.all()
 
     def get_serializer_class(self):
@@ -419,7 +436,7 @@ class WithdrawalViewSet(viewsets.ModelViewSet):
     """API for managing withdrawals — see CreateWithdrawalSerializer for the
     cycle-scoping fix that keeps a new cycle's balance clean."""
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
     queryset = Withdrawal.objects.select_related('member', 'cycle', 'created_by').prefetch_related('allocations').all()
 
     def get_serializer_class(self):
@@ -453,6 +470,12 @@ class WithdrawalViewSet(viewsets.ModelViewSet):
         except Exception as e:
             logger.warning(f"Cache invalidation failed: {str(e)}")
 
+        safe_notify_withdrawal_recorded(
+            member_profile_id=withdrawal.member_id,
+            amount=withdrawal.amount,
+            entry_date=withdrawal.date,
+        )
+
         return Response(
             WithdrawalSerializer(withdrawal).data,
             status=status.HTTP_201_CREATED
@@ -474,7 +497,7 @@ class WithdrawalViewSet(viewsets.ModelViewSet):
 class MembersListWithSavingsView(APIView):
     """GET /api/view-savings/members/"""
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
 
     def get(self, request):
         search_query = request.GET.get('search', '').strip()
@@ -565,7 +588,7 @@ class MembersListWithSavingsView(APIView):
 class MemberSavingsDetailView(APIView):
     """GET /api/view-savings/members/{member_id}/"""
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
 
     def get(self, request, member_id):
         try:
@@ -652,7 +675,7 @@ class MemberSavingsDetailView(APIView):
 class MemberSavingsHistoryView(APIView):
     """GET /api/view-savings/members/{member_id}/history/"""
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
 
     def get(self, request, member_id):
         try:
@@ -713,7 +736,7 @@ class CycleExportView(APIView):
     "selected cycle/month" (cycle_id given) — same report, different cycle.
     """
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
 
     def get(self, request):
         cycle_id = request.query_params.get('cycle_id')
@@ -738,7 +761,7 @@ class CycleExportView(APIView):
 class MemberHistoryExportView(APIView):
     """GET /api/savings/export/member/<member_id>/"""
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
 
     def get(self, request, member_id):
         try:
@@ -754,7 +777,7 @@ class MemberHistoryExportView(APIView):
 class CollectorExportView(APIView):
     """GET /api/savings/export/collector/<collector_id>/?cycle_id=<id>"""
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
 
     def get(self, request, collector_id):
         try:
@@ -779,7 +802,7 @@ class CollectorExportView(APIView):
 class AllCollectorsExportView(APIView):
     """GET /api/savings/export/collectors/?cycle_id=<id>"""
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
 
     def get(self, request):
         cycle = None
@@ -811,7 +834,7 @@ def _pdf_response(buf, filename):
 class CyclePdfExportView(APIView):
     """GET /api/savings/export/cycle/pdf/?cycle_id=<id>"""
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
 
     def get(self, request):
         cycle_id = request.query_params.get('cycle_id')
@@ -834,7 +857,7 @@ class CyclePdfExportView(APIView):
 class MemberStatementPdfExportView(APIView):
     """GET /api/savings/export/member/<member_id>/pdf/"""
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
 
     def get(self, request, member_id):
         try:
@@ -850,7 +873,7 @@ class MemberStatementPdfExportView(APIView):
 class CollectorPdfExportView(APIView):
     """GET /api/savings/export/collector/<collector_id>/pdf/?cycle_id=<id>"""
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
 
     def get(self, request, collector_id):
         try:

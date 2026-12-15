@@ -5,14 +5,11 @@ from .models import OTPToken, PendingApproval
 
 
 def send_admin_approval_email(user, approval):
-    """Send approval request to admin"""
-    
-    # Build approval URLs
-    approve_url = f"{settings.BACKEND_URL}/api/auth/approve-user/{approval.approval_token}/?action=approve"
-    reject_url = f"{settings.BACKEND_URL}/api/auth/approve-user/{approval.approval_token}/?action=reject"
-    
+    """Send approval request to admin linking to authenticated Django Admin."""
+    admin_review_url = f"{settings.BACKEND_URL}/admin/authentication/pendingapproval/"
+
     subject = f'New Member Registration Approval Required - {user.get_full_name()}'
-    
+
     html_content = f"""
     <html>
         <body style="font-family: Arial, sans-serif; line-height: 1.6;">
@@ -30,20 +27,18 @@ def send_admin_approval_email(user, approval):
                     <p><strong>Registration Date:</strong> {user.date_joined.strftime('%B %d, %Y %I:%M %p')}</p>
                 </div>
                 
-                <p><strong>Please approve or reject this registration:</strong></p>
+                <p><strong>Sign in to the admin console to review and approve or reject this registration:</strong></p>
                 
                 <div style="text-align: center; margin: 30px 0;">
-                    <a href="{approve_url}" 
-                       style="background-color: #16a34a; color: white; padding: 12px 30px; 
-                              text-decoration: none; border-radius: 5px; display: inline-block; margin: 0 10px;">
-                        ✓ Approve
-                    </a>
-                    <a href="{reject_url}" 
-                       style="background-color: #dc2626; color: white; padding: 12px 30px; 
-                              text-decoration: none; border-radius: 5px; display: inline-block; margin: 0 10px;">
-                        ✗ Reject
+                    <a href="{admin_review_url}"
+                       style="background-color: #16a34a; color: white; padding: 12px 30px;
+                              text-decoration: none; border-radius: 5px; display: inline-block;">
+                        Review Pending Approvals
                     </a>
                 </div>
+                <p style="color: #666; font-size: 12px;">
+                    Direct link: {admin_review_url}
+                </p>
             </div>
         </body>
     </html>

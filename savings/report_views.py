@@ -11,6 +11,7 @@ from decimal import Decimal
 
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
+from authentication.permissions import IsAdminRole
 from rest_framework.response import Response
 
 from .reporting import (
@@ -31,7 +32,7 @@ def _num(value):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, IsAdminRole])
 def cycle_report_json(request):
     cycle_id = request.query_params.get('cycle_id')
     if cycle_id:
@@ -70,7 +71,7 @@ def cycle_report_json(request):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, IsAdminRole])
 def member_statement_json(request, member_id):
     try:
         member = MemberProfile.objects.select_related('user').get(id=member_id)
@@ -97,7 +98,7 @@ def member_statement_json(request, member_id):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, IsAdminRole])
 def collector_summary_json(request, collector_id):
     try:
         collector = Collector.objects.get(id=collector_id)
@@ -128,7 +129,7 @@ def collector_summary_json(request, collector_id):
 
 
 @api_view(['GET'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, IsAdminRole])
 def all_collectors_summary_json(request):
     """Same per-collector numbers as collector_summary_json, just looped —
     kept as one endpoint so the 'all collectors' sheet can never disagree

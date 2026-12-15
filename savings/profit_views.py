@@ -13,6 +13,7 @@ whole cycle's deposits) with the tiered per-member charge from Section 7.
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
+from authentication.permissions import IsAdminRole
 from rest_framework import status
 
 from .models import SavingsCycle
@@ -37,7 +38,7 @@ class MemberProfitView(APIView):
     active cycle), based on the Section 7 tiered table.
     """
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
 
     def get(self, request, member_id):
         try:
@@ -71,7 +72,7 @@ class CycleProfitView(APIView):
     SavingsCycle.total_profit()'s interest_rate percentage.
     """
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
 
     def get(self, request):
         cycle = _resolve_cycle(request)

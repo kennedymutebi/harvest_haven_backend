@@ -6,6 +6,7 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from django.utils import timezone
 
+from authentication.permissions import IsAdminRole
 from savings.models import SavingsCycle
 from savings.serializers import SavingsCycleSerializer, CreateSavingsCycleSerializer
 from savings.reporting import get_cycle_summary_for_all_members
@@ -14,7 +15,7 @@ from authentication.models import MemberProfile
 
 
 class CycleViewSet(viewsets.ModelViewSet):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsAdminRole]
     queryset = SavingsCycle.objects.all()
 
     def get_serializer_class(self):

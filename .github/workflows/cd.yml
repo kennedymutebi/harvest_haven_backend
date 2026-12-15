@@ -67,6 +67,7 @@ jobs:
 
       - name: Run Django tests (infrastructure + endpoints)
         env:
+          DJANGO_SECRET_KEY: ci-test-key
           DJANGO_SETTINGS_MODULE: harvest_haven.settings
           DB_HOST: 127.0.0.1
           DB_PORT: 3306

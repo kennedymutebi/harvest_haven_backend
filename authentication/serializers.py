@@ -54,10 +54,10 @@ class UserSerializer(serializers.ModelSerializer):
         model = User
         fields = [
             'id', 'username', 'email', 'first_name', 'last_name',
-            'phone_number', 'date_joined', 
+            'phone_number', 'role', 'date_joined',
             'is_admin_approved', 'profile'
         ]
-        read_only_fields = ['id', 'date_joined', 'is_email_verified', 'is_admin_approved']
+        read_only_fields = ['id', 'role', 'date_joined', 'is_admin_approved']
 
 
 class SignUpSerializer(serializers.ModelSerializer):
@@ -94,6 +94,7 @@ class SignUpSerializer(serializers.ModelSerializer):
         place_of_residence = validated_data.pop('place_of_residence')
         
         # Create user (inactive until approved)
+        validated_data['role'] = User.Role.ADMIN
         user = User.objects.create_user(**validated_data)
         user.is_active = True  # Can be active but can't login until verified and approved
         user.save()
@@ -135,6 +136,9 @@ class LoginSerializer(serializers.Serializer):
         if not user.is_active:
             raise serializers.ValidationError('User account is disabled.')
 
+        if not user.is_admin():
+            raise serializers.ValidationError('Only administrator accounts can log in here.')
+
         if not user.is_admin_approved:
             raise serializers.ValidationError('Your account is pending admin approval.')
 
@@ -168,14 +172,9 @@ class ChangePasswordSerializer(serializers.Serializer):
 
 
 class PasswordResetRequestSerializer(serializers.Serializer):
-    """Serializer for password reset request"""
-    
+    """Serializer for password reset request — never reveals whether email exists."""
+
     email = serializers.EmailField(required=True)
-    
-    def validate_email(self, value):
-        if not User.objects.filter(email=value).exists():
-            raise serializers.ValidationError("No user found with this email address.")
-        return value
 class PasswordResetConfirmSerializer(serializers.Serializer):
     """Serializer for confirming password reset with token"""
 

@@ -34,7 +34,10 @@ class SavingsEndpointTestCase(TestCase):
 
     def setUp(self):
         self.client = APIClient()
-        self.admin = User.objects.create_user(username='admin', email='admin@test.com', password='pass12345')
+        self.admin = User.objects.create_user(
+            username='admin', email='admin@test.com', password='pass12345',
+            role=User.Role.ADMIN,
+        )
         self.client.force_authenticate(user=self.admin)
 
         member_user = User.objects.create_user(
