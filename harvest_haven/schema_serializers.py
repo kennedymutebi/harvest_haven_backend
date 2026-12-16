@@ -341,6 +341,7 @@ class MemberChatMessageDocSerializer(serializers.Serializer):
     id = serializers.CharField()
     text = serializers.CharField()
     is_from_me = serializers.BooleanField()
+    is_read = serializers.BooleanField()
     date_label = serializers.CharField()
     created_at = serializers.DateTimeField()
 

@@ -14,8 +14,10 @@ from notifications.views import (
     MobileNotificationListView,
     MobileNotificationMarkAllReadView,
     MobileNotificationMarkReadView,
+    MobileNotificationUnreadCountView,
 )
-from messaging.views import MobileMessagesView
+from messaging.views import MobileMessagesMarkReadView, MobileMessagesView
+from realtime.views import MobileUpdatesView
 from targets.views import (
     MobileTargetContributeView,
     MobileTargetDetailView,
@@ -31,6 +33,11 @@ urlpatterns = [
     path('transactions/', MobileTransactionsView.as_view(), name='mobile-transactions'),
     path('history/', MobileHistoryView.as_view(), name='mobile-history'),
     path('notifications/', MobileNotificationListView.as_view(), name='mobile-notifications'),
+    path(
+        'notifications/unread-count/',
+        MobileNotificationUnreadCountView.as_view(),
+        name='mobile-notifications-unread-count',
+    ),
     path(
         'notifications/read-all/',
         MobileNotificationMarkAllReadView.as_view(),
@@ -53,4 +60,10 @@ urlpatterns = [
         name='mobile-target-contribute',
     ),
     path('messages/', MobileMessagesView.as_view(), name='mobile-messages'),
+    path(
+        'messages/read/',
+        MobileMessagesMarkReadView.as_view(),
+        name='mobile-messages-read',
+    ),
+    path('updates/', MobileUpdatesView.as_view(), name='mobile-updates'),
 ]

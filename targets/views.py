@@ -31,6 +31,7 @@ from harvest_haven.schema_serializers import (
     TargetItemDocSerializer,
 )
 from targets.infrastructure import DjangoTargetRepository
+from realtime.events import emit_target_event
 from targets_domain.policies import (
     InsufficientEarmarkBalanceError,
     TargetNotFoundError,
@@ -149,7 +150,14 @@ class MobileTargetsListCreateView(MobileAuthAPIView):
         except TargetValidationError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
-        return Response(_format_target(created), status=status.HTTP_201_CREATED)
+        formatted = _format_target(created)
+        emit_target_event(
+            'created',
+            member_user_id=request.user.pk,
+            target_data=formatted,
+        )
+
+        return Response(formatted, status=status.HTTP_201_CREATED)
 
 
 class MobileTargetDetailView(MobileAuthAPIView):
@@ -194,7 +202,14 @@ class MobileTargetDetailView(MobileAuthAPIView):
         except TargetValidationError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
-        return Response(_format_target(updated), status=status.HTTP_200_OK)
+        formatted = _format_target(updated)
+        emit_target_event(
+            'updated',
+            member_user_id=request.user.pk,
+            target_data=formatted,
+        )
+
+        return Response(formatted, status=status.HTTP_200_OK)
 
     @extend_schema(
         tags=['Mobile Targets'],
@@ -213,6 +228,12 @@ class MobileTargetDetailView(MobileAuthAPIView):
             )
         except TargetNotFoundError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_404_NOT_FOUND)
+
+        emit_target_event(
+            'deleted',
+            member_user_id=request.user.pk,
+            target_data={'id': str(result.target_id), 'action': result.action},
+        )
 
         if result.action == 'deleted':
             return Response(status=status.HTTP_204_NO_CONTENT)
@@ -259,6 +280,15 @@ class MobileTargetContributeView(MobileAuthAPIView):
                     target_id=target_id,
                     amount=request.data.get('amount'),
                     note=request.data.get('note'),
+                )
+                emit_target_event(
+                    'contributed',
+                    member_user_id=request.user.pk,
+                    target_data={
+                        'target': _format_target(result.target),
+                        'available_to_earmark': result.available_to_earmark,
+                        'amount': result.contribution.amount,
+                    },
                 )
         except TargetNotFoundError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_404_NOT_FOUND)

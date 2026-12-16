@@ -3,6 +3,7 @@
 from django.urls import path
 
 from notifications.views import (
+    AdminNotificationUnreadCountView,
     AdminSendNotificationView,
     AdminSentNotificationsListView,
 )
@@ -10,4 +11,9 @@ from notifications.views import (
 urlpatterns = [
     path('send/', AdminSendNotificationView.as_view(), name='admin-notifications-send'),
     path('sent/', AdminSentNotificationsListView.as_view(), name='admin-notifications-sent'),
+    path(
+        'unread-count/',
+        AdminNotificationUnreadCountView.as_view(),
+        name='admin-notifications-unread-count',
+    ),
 ]

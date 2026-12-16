@@ -35,6 +35,7 @@ class MemberChatMessageView:
     is_from_me: bool
     date_label: str
     created_at: str
+    is_read: bool = False
 
 
 @dataclass(frozen=True)

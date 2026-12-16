@@ -41,6 +41,11 @@ from messaging_domain.use_cases import (
     SendMemberMessageUseCase,
 )
 from notifications.infrastructure import safe_notify_admin_reply
+from realtime.events import (
+    emit_admin_unread_updated,
+    emit_chat_message_created,
+    emit_chat_messages_read,
+)
 
 
 def _parse_int(raw, field_name: str, *, default: int) -> int:
@@ -69,6 +74,7 @@ def _format_member_message(msg) -> dict:
         'id': msg.id,
         'text': msg.text,
         'is_from_me': msg.is_from_me,
+        'is_read': msg.is_read,
         'date_label': msg.date_label,
         'created_at': msg.created_at,
     }
@@ -121,6 +127,12 @@ class MobileMessagesView(MobileAuthAPIView):
         except MessageValidationError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
+        emit_chat_messages_read(
+            member_profile_id=request.user.profile.id,
+            member_user_id=request.user.pk,
+            reader_role='member',
+        )
+
         next_url, prev_url = _page_links(
             request, page=snap.page, page_size=snap.page_size, count=snap.count
         )
@@ -165,7 +177,9 @@ class MobileMessagesView(MobileAuthAPIView):
         )
         try:
             with transaction.atomic():
-                MemberProfile.objects.select_for_update().get(pk=request.user.profile.id)
+                profile = MemberProfile.objects.select_for_update().select_related('user').get(
+                    pk=request.user.profile.id
+                )
                 created = SendMemberMessageUseCase(
                     DjangoMessagingRepository(),
                     clock=timezone.now,
@@ -177,12 +191,51 @@ class MobileMessagesView(MobileAuthAPIView):
                     sender_user_id=request.user.pk,
                     text=request.data.get('text'),
                 )
+                member_name = profile.user.get_full_name() or profile.user.username
+                emit_chat_message_created(
+                    message_id=created.id,
+                    member_profile_id=profile.id,
+                    member_user_id=profile.user_id,
+                    membership_id=profile.membership_id,
+                    member_name=member_name,
+                    sender_role='member',
+                    sender_id=str(request.user.pk),
+                    sender_name=member_name,
+                    text=created.text,
+                    date_label=created.date_label,
+                    created_at=created.created_at,
+                )
+                emit_admin_unread_updated()
         except MessageRateLimitError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_429_TOO_MANY_REQUESTS)
         except MessageValidationError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         return Response(_format_member_message(created), status=status.HTTP_201_CREATED)
+
+
+class MobileMessagesMarkReadView(MobileAuthAPIView):
+    """POST /api/mobile/messages/read/ — mark admin replies read while viewing chat."""
+
+    permission_classes = [IsAuthenticated, IsMemberRole]
+
+    @extend_schema(
+        tags=['Mobile Messages'],
+        summary='Mark all admin replies in member thread as read',
+        request=None,
+        responses={200: OpenApiTypes.OBJECT},
+    )
+    def post(self, request):
+        updated = DjangoMessagingRepository().mark_admin_replies_read_by_member(
+            member_profile_id=request.user.profile.id
+        )
+        if updated > 0:
+            emit_chat_messages_read(
+                member_profile_id=request.user.profile.id,
+                member_user_id=request.user.pk,
+                reader_role='member',
+            )
+        return Response({'updated': updated}, status=status.HTTP_200_OK)
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +331,18 @@ class AdminConversationThreadView(APIView):
         except MessageValidationError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
+        member_user_id = (
+            MemberProfile.objects.filter(pk=member_id)
+            .values_list('user_id', flat=True)
+            .first()
+        )
+        emit_chat_messages_read(
+            member_profile_id=member_id,
+            member_user_id=member_user_id,
+            reader_role='admin',
+        )
+        emit_admin_unread_updated()
+
         next_url, prev_url = _page_links(
             request, page=snap.page, page_size=snap.page_size, count=snap.count
         )
@@ -326,15 +391,32 @@ class AdminConversationReplyView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         try:
-            created = SendAdminReplyUseCase(
-                DjangoMessagingRepository(),
-                today_provider=timezone.localdate,
-                to_local_date=timezone.localdate,
-            ).execute(
-                member_profile_id=member_id,
-                admin_user_id=request.user.pk,
-                text=request.data.get('text'),
-            )
+            with transaction.atomic():
+                created = SendAdminReplyUseCase(
+                    DjangoMessagingRepository(),
+                    today_provider=timezone.localdate,
+                    to_local_date=timezone.localdate,
+                ).execute(
+                    member_profile_id=member_id,
+                    admin_user_id=request.user.pk,
+                    text=request.data.get('text'),
+                )
+                profile = MemberProfile.objects.select_related('user').filter(pk=member_id).first()
+                if profile is not None:
+                    member_name = profile.user.get_full_name() or profile.user.username
+                    emit_chat_message_created(
+                        message_id=created.id,
+                        member_profile_id=profile.id,
+                        member_user_id=profile.user_id,
+                        membership_id=profile.membership_id,
+                        member_name=member_name,
+                        sender_role='admin',
+                        sender_id=created.sender_id,
+                        sender_name=created.sender_name,
+                        text=created.text,
+                        date_label=created.date_label,
+                        created_at=created.created_at,
+                    )
         except ConversationNotFoundError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_404_NOT_FOUND)
         except MessageValidationError as exc:

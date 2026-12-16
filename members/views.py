@@ -364,6 +364,8 @@ class MemberViewSet(viewsets.ModelViewSet):
                     actor=to_user_auth_record(request.user),
                     member_profile_id=member.pk,
                 )
+                from realtime.events import emit_admin_unread_updated
+                emit_admin_unread_updated()
         except PermissionDeniedError as exc:
             return Response({'error': str(exc)}, status=status.HTTP_403_FORBIDDEN)
         except MemberNotFoundError as exc:
@@ -440,6 +442,8 @@ class MemberViewSet(viewsets.ModelViewSet):
                     actor=to_user_auth_record(request.user),
                     member_profile_id=member.pk,
                 )
+                from realtime.events import emit_admin_unread_updated
+                emit_admin_unread_updated()
         except PermissionDeniedError as exc:
             return Response({'error': str(exc)}, status=status.HTTP_403_FORBIDDEN)
         except MemberNotFoundError as exc:

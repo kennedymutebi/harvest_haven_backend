@@ -26,6 +26,11 @@ from notifications_domain.use_cases import (
     CreatePasswordChangedNotificationUseCase,
     CreateWithdrawalNotificationUseCase,
 )
+from notifications_domain.policies import format_notification_date_label
+from realtime.events import (
+    emit_admin_notification_sent,
+    emit_notification_created,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +102,26 @@ class DjangoNotificationRepository:
             batch_id=None,
             created_at=timezone.now(),
         )
+        user_id = (
+            MemberProfile.objects.filter(pk=member_profile_id)
+            .values_list('user_id', flat=True)
+            .first()
+        )
+        unread_count = Notification.objects.filter(
+            member_id=member_profile_id, is_read=False
+        ).count()
+        emit_notification_created(
+            notification_id=obj.pk,
+            member_user_id=user_id,
+            category=obj.category,
+            title=obj.title,
+            body=obj.body,
+            date_label=format_notification_date_label(
+                timezone.localdate(obj.created_at), today=timezone.localdate()
+            ),
+            created_at=obj.created_at,
+            unread_count=unread_count,
+        )
         return _to_record(obj)
 
     def resolve_active_member_ids(
@@ -145,6 +170,19 @@ class DjangoNotificationRepository:
         ]
         with transaction.atomic():
             Notification.objects.bulk_create(objs, batch_size=500)
+            recipient_user_ids = list(
+                MemberProfile.objects.filter(pk__in=member_ids)
+                .values_list('user_id', flat=True)
+            )
+            emit_admin_notification_sent(
+                batch_id=str(batch_uuid),
+                category=category.value,
+                title=title,
+                body=body,
+                recipient_count=len(objs),
+                created_at=now,
+                recipient_user_ids=recipient_user_ids,
+            )
 
         return AdminSendResult(
             batch_id=str(batch_uuid),

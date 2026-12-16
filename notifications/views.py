@@ -36,6 +36,7 @@ from notifications_domain.use_cases import (
     MarkNotificationReadUseCase,
     SendAdminNotificationUseCase,
 )
+from realtime.events import emit_notification_read, get_admin_unread_counts
 
 
 def _parse_int(raw, field_name: str, *, default: int) -> int:
@@ -146,7 +147,36 @@ class MobileNotificationMarkReadView(MobileAuthAPIView):
         except NotificationNotFoundError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_404_NOT_FOUND)
 
-        return Response(_format_notification_item(item), status=status.HTTP_200_OK)
+        unread_count = DjangoNotificationRepository().count_unread(
+            member_profile_id=request.user.profile.id
+        )
+        emit_notification_read(
+            member_user_id=request.user.pk,
+            notification_id=notification_id,
+            unread_count=unread_count,
+            all_read=False,
+        )
+
+        payload = _format_notification_item(item)
+        payload['unread_count'] = unread_count
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class MobileNotificationUnreadCountView(MobileAuthAPIView):
+    """GET /api/mobile/notifications/unread-count/ — lightweight unread badge count."""
+
+    permission_classes = [IsAuthenticated, IsMemberRole]
+
+    @extend_schema(
+        tags=['Mobile Notifications'],
+        summary='Get lightweight unread notification count for member',
+        responses={200: OpenApiTypes.OBJECT},
+    )
+    def get(self, request):
+        unread_count = DjangoNotificationRepository().count_unread(
+            member_profile_id=request.user.profile.id
+        )
+        return Response({'unread_count': unread_count}, status=status.HTTP_200_OK)
 
 
 class MobileNotificationMarkAllReadView(MobileAuthAPIView):
@@ -164,6 +194,12 @@ class MobileNotificationMarkAllReadView(MobileAuthAPIView):
         updated = MarkAllNotificationsReadUseCase(
             DjangoNotificationRepository()
         ).execute(member_profile_id=request.user.profile.id)
+        emit_notification_read(
+            member_user_id=request.user.pk,
+            notification_id=None,
+            unread_count=0,
+            all_read=True,
+        )
         return Response(
             {'updated': updated, 'unread_count': 0},
             status=status.HTTP_200_OK,
@@ -297,3 +333,17 @@ class AdminSentNotificationsListView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+class AdminNotificationUnreadCountView(APIView):
+    """GET /api/notifications/unread-count/ — lightweight unread count for admin bell."""
+
+    permission_classes = [IsAuthenticated, IsAdminRole]
+
+    @extend_schema(
+        tags=['Admin Notifications'],
+        summary='Get lightweight unread counts for admin notification bell',
+        responses={200: OpenApiTypes.OBJECT},
+    )
+    def get(self, request):
+        return Response(get_admin_unread_counts(), status=status.HTTP_200_OK)

@@ -384,6 +384,8 @@ class MobileForgotPasswordView(MobileAuthAPIView):
                     member_repo=DjangoMemberAuthRepository(),
                     otp_repo=DjangoOtpResetRepository(),
                 ).execute(user_id=serializer.validated_data['user_id'])
+                from realtime.events import emit_admin_unread_updated
+                emit_admin_unread_updated()
         except Exception:
             logger.exception("Unexpected error during mobile forgot-password")
             return Response(

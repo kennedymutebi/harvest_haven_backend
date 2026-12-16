@@ -27,7 +27,7 @@
     command: >
       sh -c "python manage.py migrate &&
              python manage.py collectstatic --noinput &&
-             gunicorn harvest_haven.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 120 --graceful-timeout 120 --keep-alive 5 --access-logfile - --error-logfile -"
+             daphne -b 0.0.0.0 -p 8000 harvest_haven.asgi:application"
     volumes:
       - static_volume:/app/staticfiles
       - media_volume:/app/media
@@ -39,6 +39,10 @@
       # Database connection (must override for Docker networking)
       - DB_HOST=db
       - DB_PORT=3309
+      # Redis connection (existing harvest_haven_redis container; /1 cache, /2 Channels)
+      - REDIS_HOST=${REDIS_HOST:-harvest_haven_redis}
+      - REDIS_PORT=${REDIS_PORT:-6379}
+      - REDIS_CHANNEL_DB=${REDIS_CHANNEL_DB:-2}
       # SMS Configuration - Load from .env file, NO HARDCODED VALUES!
       # These will use values from .env file
       - AFRICASTALKING_USERNAME=${AFRICASTALKING_USERNAME}

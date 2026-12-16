@@ -29,6 +29,7 @@ DEBUG = os.environ.get('DEBUG', 'False') == 'True'
 ALLOWED_HOSTS = os.environ.get('ALLOWED_HOSTS', 'localhost,127.0.0.1,10.10.158.81').split(',')
 
 INSTALLED_APPS = [
+    'daphne',
     'django.contrib.admin',
     'django.contrib.auth',
     'django.contrib.contenttypes',
@@ -37,6 +38,7 @@ INSTALLED_APPS = [
     'django.contrib.staticfiles',
     
     # Third party apps
+    'channels',
     'rest_framework',
     'rest_framework_simplejwt',
     'rest_framework_simplejwt.token_blacklist',
@@ -53,6 +55,7 @@ INSTALLED_APPS = [
     'notifications',
     'targets',
     'messaging',
+    'realtime',
 ]
 
 MIDDLEWARE = [
@@ -86,6 +89,7 @@ TEMPLATES = [
 ]
 
 WSGI_APPLICATION = 'harvest_haven.wsgi.application'
+ASGI_APPLICATION = 'harvest_haven.asgi.application'
 
 # Database Configuration - Using environment variables i cover
 DATABASES = {
@@ -316,6 +320,17 @@ CACHES = {
 # Move sessions to Redis too — takes load off MySQL on every authenticated request
 SESSION_ENGINE = "django.contrib.sessions.backends.cache"
 SESSION_CACHE_ALIAS = "default"
+
+# Django Channels layer (uses separate Redis DB /2 from Django cache /1)
+REDIS_CHANNEL_DB = os.environ.get('REDIS_CHANNEL_DB', '2')
+CHANNEL_LAYERS = {
+    'default': {
+        'BACKEND': 'channels_redis.core.RedisChannelLayer',
+        'CONFIG': {
+            'hosts': [f'redis://{REDIS_HOST}:{REDIS_PORT}/{REDIS_CHANNEL_DB}'],
+        },
+    },
+}
 
 
 

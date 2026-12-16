@@ -23,6 +23,7 @@ urlpatterns = [
     path('api/dashboard/', include('dashboard.urls')),  # ← ADD THIS LINE
     path('api/notifications/', include('notifications.urls')),
     path('api/messages/', include('messaging.urls')),
+    path('api/realtime/', include('realtime.urls')),
     path('api/mobile/', include('mobile_api.urls')),
 ]
 

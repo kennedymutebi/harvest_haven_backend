@@ -27,4 +27,4 @@ RUN mkdir -p /app/logs
 
 EXPOSE 8000
 
-CMD ["gunicorn", "harvest_haven.wsgi:application", "--bind", "0.0.0.0:8000", "--workers", "3"]
+CMD ["daphne", "-b", "0.0.0.0", "-p", "8000", "harvest_haven.asgi:application"]

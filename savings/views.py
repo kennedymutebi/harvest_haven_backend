@@ -31,6 +31,11 @@ from notifications.infrastructure import (
     safe_notify_deposit_recorded,
     safe_notify_withdrawal_recorded,
 )
+from realtime.events import (
+    emit_saving_entry_event,
+    emit_saving_event,
+    emit_withdrawal_event,
+)
 from .pdf_exports import (
     build_cycle_pdf,
     build_member_statement_pdf,
@@ -40,6 +45,35 @@ from .pdf_exports import (
 import logging
 
 logger = logging.getLogger(__name__)
+
+MEMBERS_SAVINGS_CACHE_VER_KEY = 'members_savings_cache_ver'
+
+
+def get_members_savings_cache_version() -> int:
+    try:
+        ver = cache.get(MEMBERS_SAVINGS_CACHE_VER_KEY)
+        if ver is None:
+            cache.set(MEMBERS_SAVINGS_CACHE_VER_KEY, 1, timeout=None)
+            return 1
+        return int(ver)
+    except Exception:
+        return 1
+
+
+def invalidate_members_savings_cache() -> None:
+    """Invalidate cached members-with-savings snapshots on both Redis and LocMemCache."""
+    try:
+        if hasattr(cache, 'delete_pattern'):
+            cache.delete_pattern('*members_savings_*')
+    except Exception as e:
+        logger.warning(f"Cache pattern invalidation failed: {str(e)}")
+    try:
+        try:
+            cache.incr(MEMBERS_SAVINGS_CACHE_VER_KEY)
+        except ValueError:
+            cache.set(MEMBERS_SAVINGS_CACHE_VER_KEY, 2, timeout=None)
+    except Exception as e:
+        logger.warning(f"Cache version bump failed: {str(e)}")
 
 
 # ============================================
@@ -87,10 +121,7 @@ class SavingsEntryViewSet(viewsets.ModelViewSet):
 
         # Invalidate cached members/savings lists so new deposits show up
         # immediately instead of waiting for the cache TTL to expire.
-        try:
-            cache.delete_pattern("*members_savings_*")
-        except Exception as e:
-            logger.warning(f"Cache invalidation failed: {str(e)}")
+        invalidate_members_savings_cache()
 
         send_sms = str(request.data.get('send_sms', 'false')).lower() == 'true'
         if send_sms:
@@ -114,6 +145,7 @@ class SavingsEntryViewSet(viewsets.ModelViewSet):
             amount=entry.amount,
             entry_date=entry.date,
         )
+        emit_saving_entry_event('created', entry)
 
         return Response(
             SavingsEntrySerializer(entry).data,
@@ -134,10 +166,7 @@ class SavingsEntryViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         entry = serializer.save()
 
-        try:
-            cache.delete_pattern("*members_savings_*")
-        except Exception as e:
-            logger.warning(f"Cache invalidation failed: {str(e)}")
+        invalidate_members_savings_cache()
 
         try:
             SMSService.send_savings_update_notification(
@@ -147,6 +176,8 @@ class SavingsEntryViewSet(viewsets.ModelViewSet):
             )
         except Exception as e:
             logger.error(f"SMS update notification failed: {str(e)}")
+
+        emit_saving_entry_event('updated', entry)
 
         return Response(SavingsEntrySerializer(entry).data)
     def destroy(self, request, *args, **kwargs):
@@ -169,13 +200,22 @@ class SavingsEntryViewSet(viewsets.ModelViewSet):
                 },
                 status=status.HTTP_400_BAD_REQUEST
             )
+        entry_meta = {
+            'entry_id': entry.pk,
+            'member_profile_id': entry.member_id,
+            'member_user_id': entry.member.user_id,
+            'member_name': entry.member.user.get_full_name() or entry.member.user.username,
+            'membership_id': entry.member.membership_id,
+            'amount': entry.amount,
+            'entry_date': entry.date,
+            'cycle_id': entry.cycle_id,
+        }
         entry.delete()
 
         # Invalidate cache on delete too.
-        try:
-            cache.delete_pattern("*members_savings_*")
-        except Exception as e:
-            logger.warning(f"Cache invalidation failed: {str(e)}")
+        invalidate_members_savings_cache()
+
+        emit_saving_event('deleted', **entry_meta)
 
         return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -202,16 +242,14 @@ class LateSavingsEntryView(APIView):
 
         entry = serializer.save(created_by=request.user)
 
-        try:
-            cache.delete_pattern("*members_savings_*")
-        except Exception as e:
-            logger.warning(f"Cache invalidation failed: {str(e)}")
+        invalidate_members_savings_cache()
 
         safe_notify_deposit_recorded(
             member_profile_id=entry.member_id,
             amount=entry.amount,
             entry_date=entry.date,
         )
+        emit_saving_entry_event('created', entry)
 
         return Response(SavingsEntrySerializer(entry).data, status=status.HTTP_201_CREATED)
 
@@ -465,16 +503,14 @@ class WithdrawalViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         withdrawal = serializer.save(created_by=request.user)
 
-        try:
-            cache.delete_pattern("*members_savings_*")
-        except Exception as e:
-            logger.warning(f"Cache invalidation failed: {str(e)}")
+        invalidate_members_savings_cache()
 
         safe_notify_withdrawal_recorded(
             member_profile_id=withdrawal.member_id,
             amount=withdrawal.amount,
             entry_date=withdrawal.date,
         )
+        emit_withdrawal_event(withdrawal)
 
         return Response(
             WithdrawalSerializer(withdrawal).data,
@@ -503,7 +539,8 @@ class MembersListWithSavingsView(APIView):
         search_query = request.GET.get('search', '').strip()
         show_all = request.GET.get('all', '').lower() == 'true'
 
-        cache_key = f"members_savings_{request.user.id}_{search_query}_{show_all}"
+        cache_ver = get_members_savings_cache_version()
+        cache_key = f"members_savings_v{cache_ver}_{request.user.id}_{search_query}_{show_all}"
         try:
             cached = cache.get(cache_key)
         except Exception as e:

@@ -48,6 +48,7 @@ def _to_member_view(
         is_from_me=(rec.sender_role == MessageSenderRole.MEMBER),
         date_label=format_chat_date_label(to_local_date(rec.created_at), today=today),
         created_at=rec.created_at.isoformat(),
+        is_read=bool(rec.is_read),
     )
 
 

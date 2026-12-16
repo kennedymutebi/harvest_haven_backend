@@ -12,6 +12,8 @@ from savings.serializers import SavingsCycleSerializer, CreateSavingsCycleSerial
 from savings.reporting import get_cycle_summary_for_all_members
 from savings.infrastructure import get_cycle_total_profit
 from authentication.models import MemberProfile
+from realtime.events import emit_cycle_event
+from savings.views import invalidate_members_savings_cache
 
 
 class CycleViewSet(viewsets.ModelViewSet):
@@ -36,6 +38,8 @@ class CycleViewSet(viewsets.ModelViewSet):
         serializer = CreateSavingsCycleSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         cycle = serializer.save()
+        invalidate_members_savings_cache()
+        emit_cycle_event('created', cycle_id=cycle.pk, name=cycle.name, status=cycle.status)
         return Response(SavingsCycleSerializer(cycle).data, status=status.HTTP_201_CREATED)
 
     def update(self, request, *args, **kwargs):
@@ -100,6 +104,8 @@ class CycleViewSet(viewsets.ModelViewSet):
         cycle.status = 'closed'
         cycle.end_date = timezone.now().date()
         cycle.save()
+        invalidate_members_savings_cache()
+        emit_cycle_event('closed', cycle_id=cycle.pk, name=cycle.name, status=cycle.status)
         return Response(SavingsCycleSerializer(cycle).data)
 
     @action(detail=True, methods=['post'])
@@ -108,6 +114,8 @@ class CycleViewSet(viewsets.ModelViewSet):
         cycle.status = 'active'
         cycle.end_date = None
         cycle.save()
+        invalidate_members_savings_cache()
+        emit_cycle_event('reopened', cycle_id=cycle.pk, name=cycle.name, status=cycle.status)
         return Response(SavingsCycleSerializer(cycle).data)
 
     @action(detail=True, methods=['get'])
