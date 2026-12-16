@@ -66,12 +66,14 @@ class MobileProfileResponseDocSerializer(serializers.Serializer):
 
 class AdminActivationCodeResponseDocSerializer(serializers.Serializer):
     membership_id = serializers.CharField()
+    username = serializers.CharField()
     activation_code = serializers.CharField(help_text='One-time 6-digit code; returned once.')
     expires_at = serializers.DateTimeField()
 
 
 class AdminResetCodeResponseDocSerializer(serializers.Serializer):
     membership_id = serializers.CharField()
+    username = serializers.CharField()
     reset_code = serializers.CharField(help_text='One-time 6-digit code; returned once.')
     expires_at = serializers.DateTimeField()
 
@@ -80,6 +82,7 @@ class OpenResetRequestItemDocSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     member_id = serializers.IntegerField()
     membership_id = serializers.CharField()
+    username = serializers.CharField()
     member_name = serializers.CharField()
     requested_at = serializers.DateTimeField()
 

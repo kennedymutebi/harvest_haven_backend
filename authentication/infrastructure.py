@@ -471,6 +471,7 @@ class DjangoOtpResetRepository:
                     membership_id=row.member.membership_id,
                     member_name=member_name,
                     requested_at=row.requested_at,
+                    username=user.username,
                 )
             )
         return result

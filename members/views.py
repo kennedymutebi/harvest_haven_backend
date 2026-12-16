@@ -92,10 +92,11 @@ class MemberViewSet(viewsets.ModelViewSet):
             if collector_id:
                 queryset = queryset.filter(collector_id=collector_id)
 
-            # Search by name, email, membership_id
+            # Search by name, username, email, phone, membership_id
             if search:
                 queryset = queryset.filter(
                     Q(membership_id__icontains=search) |
+                    Q(user__username__icontains=search) |
                     Q(user__first_name__icontains=search) |
                     Q(user__last_name__icontains=search) |
                     Q(user__email__icontains=search) |
@@ -323,6 +324,7 @@ class MemberViewSet(viewsets.ModelViewSet):
                 'Issued activation code',
                 value={
                     'membership_id': 'MEM001',
+                    'username': 'janedoe',
                     'activation_code': '482910',
                     'expires_at': '2026-12-14T10:00:00+00:00',
                 },
@@ -378,6 +380,7 @@ class MemberViewSet(viewsets.ModelViewSet):
         return Response(
             {
                 'membership_id': issued.membership_id,
+                'username': member.user.username,
                 'activation_code': issued.code,
                 'expires_at': issued.expires_at.isoformat(),
             },
@@ -399,6 +402,7 @@ class MemberViewSet(viewsets.ModelViewSet):
                 'Issued reset code',
                 value={
                     'membership_id': 'MEM001',
+                    'username': 'janedoe',
                     'reset_code': '739204',
                     'expires_at': '2026-12-13T12:00:00+00:00',
                 },
@@ -456,6 +460,7 @@ class MemberViewSet(viewsets.ModelViewSet):
         return Response(
             {
                 'membership_id': issued.membership_id,
+                'username': member.user.username,
                 'reset_code': issued.code,
                 'expires_at': issued.expires_at.isoformat(),
             },
@@ -497,6 +502,7 @@ class MemberViewSet(viewsets.ModelViewSet):
                 'id': item.request_id,
                 'member_id': item.member_id,
                 'membership_id': item.membership_id,
+                'username': item.username,
                 'member_name': item.member_name,
                 'requested_at': item.requested_at.isoformat(),
             }

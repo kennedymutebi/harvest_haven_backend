@@ -132,6 +132,7 @@ class OpenResetRequestRecord:
     membership_id: str
     member_name: str
     requested_at: datetime
+    username: str = ""
 
 
 @dataclass(frozen=True)

@@ -18,6 +18,7 @@ class MemberListSerializer(serializers.ModelSerializer):
     """
 
     full_name = serializers.SerializerMethodField()
+    username = serializers.CharField(source='user.username', read_only=True)
     email = serializers.EmailField(source='user.email')
     phone_number = serializers.CharField(source='user.phone_number')
     total_savings = serializers.SerializerMethodField()
@@ -29,7 +30,7 @@ class MemberListSerializer(serializers.ModelSerializer):
     class Meta:
         model = MemberProfile
         fields = [
-            'id', 'membership_id', 'full_name', 'email', 'phone_number',
+            'id', 'membership_id', 'username', 'full_name', 'email', 'phone_number',
             'place_of_residence', 'date_joined', 'total_savings',
             'total_withdrawn', 'current_balance',
             'is_active_member', 'registered_by', 'collector_id', 'collector_name'
@@ -77,6 +78,7 @@ class MemberDetailSerializer(serializers.ModelSerializer):
     separately for anyone who explicitly wants the all-time figures.
     """
 
+    username = serializers.CharField(source='user.username', read_only=True)
     email = serializers.EmailField(source='user.email', read_only=True)
     first_name = serializers.CharField(source='user.first_name', read_only=True)
     last_name = serializers.CharField(source='user.last_name', read_only=True)
@@ -100,7 +102,7 @@ class MemberDetailSerializer(serializers.ModelSerializer):
     class Meta:
         model = MemberProfile
         fields = [
-            'id', 'membership_id', 'email', 'first_name', 'last_name',
+            'id', 'membership_id', 'username', 'email', 'first_name', 'last_name',
             'full_name', 'phone_number', 'place_of_residence', 'date_joined',
             'profile_picture', 'is_active_member', 'date_of_birth',
             'national_id', 'emergency_contact_name', 'emergency_contact_phone',

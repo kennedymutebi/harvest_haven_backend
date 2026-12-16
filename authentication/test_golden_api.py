@@ -266,7 +266,7 @@ class GoldenAPIBaselineTest(TestCase):
         self.assertEqual(
             set(list_resp.data['results'][0].keys()),
             {
-                'id', 'membership_id', 'full_name', 'email', 'phone_number',
+                'id', 'membership_id', 'username', 'full_name', 'email', 'phone_number',
                 'place_of_residence', 'date_joined', 'total_savings',
                 'total_withdrawn', 'current_balance', 'is_active_member',
                 'registered_by', 'collector_id', 'collector_name',
@@ -278,7 +278,7 @@ class GoldenAPIBaselineTest(TestCase):
         self.assertEqual(
             set(detail_resp.data.keys()),
             {
-                'id', 'membership_id', 'email', 'first_name', 'last_name',
+                'id', 'membership_id', 'username', 'email', 'first_name', 'last_name',
                 'full_name', 'phone_number', 'place_of_residence', 'date_joined',
                 'profile_picture', 'is_active_member', 'date_of_birth',
                 'national_id', 'emergency_contact_name', 'emergency_contact_phone',
@@ -309,6 +309,7 @@ class GoldenAPIBaselineTest(TestCase):
         )
         self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
         self.assertIn('membership_id', resp.data)
+        self.assertEqual(resp.data['username'], 'briankato')
         self.assertEqual(resp.data['collector_id'], self.collector.id)
 
     # ------------------------------------------------------------------
