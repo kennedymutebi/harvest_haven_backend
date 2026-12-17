@@ -60,6 +60,12 @@ class MobileProfileResponseDocSerializer(serializers.Serializer):
     language = serializers.ChoiceField(choices=['English', 'Luganda'])
 
 
+class MobileProfilePhotoUploadDocSerializer(serializers.Serializer):
+    photo = serializers.ImageField(
+        help_text='Profile image (JPEG/PNG/WebP, max 5 MB; resized to <=512px, EXIF stripped).'
+    )
+
+
 # ---------------------------------------------------------------------------
 # Admin Member Codes
 # ---------------------------------------------------------------------------

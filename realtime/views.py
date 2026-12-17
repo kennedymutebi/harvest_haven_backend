@@ -24,7 +24,7 @@ from authentication.permissions import IsAdminRole, IsMemberRole
 from messaging.models import ChatMessage
 from notifications.models import Notification
 from notifications_domain.policies import format_notification_date_label
-from realtime.events import get_admin_unread_counts
+from realtime.events import _member_balance_snapshot, get_admin_unread_counts
 from savings.models import SavingsEntry, Withdrawal
 from targets.infrastructure import DjangoTargetRepository
 from targets.models import SavingsTarget
@@ -192,6 +192,9 @@ class MobileUpdatesView(MobileAuthAPIView):
         has_changes = bool(
             balance_changed or notifications_list or messages_list or targets_list
         )
+        balance_snapshot = (
+            _member_balance_snapshot(member_profile_id) if balance_changed else None
+        )
 
         return Response(
             {
@@ -199,6 +202,7 @@ class MobileUpdatesView(MobileAuthAPIView):
                 'unread_notifications': unread_notifications,
                 'has_changes': has_changes,
                 'balance_changed': balance_changed,
+                'balance': balance_snapshot,
                 'savings': savings_list,
                 'withdrawals': withdrawals_list,
                 'notifications': notifications_list,

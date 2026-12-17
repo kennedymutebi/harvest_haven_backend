@@ -7,10 +7,11 @@ and channel/Redis failures are caught and logged without breaking business logic
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 import logging
 from typing import Iterable, Optional, Sequence
+import uuid
 
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
@@ -29,9 +30,20 @@ def user_group_name(user_id: int) -> str:
 def _serialize_scalar(val):
     if isinstance(val, Decimal):
         return float(val)
-    if isinstance(val, datetime):
+    if isinstance(val, (datetime, date)):
         return val.isoformat()
+    if isinstance(val, uuid.UUID):
+        return str(val)
     return val
+
+
+def _sanitize_for_channel_layer(value):
+    """Recursively convert values to msgpack/JSON-safe primitives for channels_redis."""
+    if isinstance(value, dict):
+        return {str(k): _sanitize_for_channel_layer(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_for_channel_layer(v) for v in value]
+    return _serialize_scalar(value)
 
 
 def _send_to_groups(groups: Sequence[str], *, event_type: str, data: dict, timestamp: str) -> None:
@@ -82,7 +94,7 @@ def publish_event(
 
     timestamp = timezone.now().isoformat()
     frozen_groups = tuple(unique_groups)
-    frozen_data = dict(data)
+    frozen_data = _sanitize_for_channel_layer(dict(data))
 
     def _dispatch():
         _send_to_groups(
@@ -96,22 +108,62 @@ def publish_event(
 
 
 def _member_balance_snapshot(member_profile_id: int) -> Optional[dict]:
-    """Compute a lightweight live balance snapshot for incremental mobile updates."""
+    """Compute a lightweight live balance snapshot (Decimal-safe, Africa/Kampala today)."""
     try:
-        from savings.infrastructure import get_balances_for_members
-        from savings.models import SavingsCycle
+        from django.db.models import Sum
 
+        from savings.infrastructure import get_available_balance, get_balances_for_members
+        from savings.models import SavingsCycle, SavingsEntry, Withdrawal
+
+        today = timezone.localdate()
         active_cycle = SavingsCycle.objects.filter(status='active').first()
+
+        received_today = (
+            SavingsEntry.objects.filter(member_id=member_profile_id, date=today)
+            .aggregate(total=Sum('amount'))['total']
+            or Decimal('0.00')
+        )
+        withdrawn_today = (
+            Withdrawal.objects.filter(member_id=member_profile_id, date=today)
+            .aggregate(total=Sum('amount'))['total']
+            or Decimal('0.00')
+        )
+
         if not active_cycle:
-            return None
+            available = get_available_balance(member_profile_id)
+            return {
+                'total_balance': float(available),
+                'this_month': 0.0,
+                'brought_forward': float(available),
+                'deposits': 0.0,
+                'withdrawals': 0.0,
+                'received_today': float(received_today),
+                'withdrawn_today': float(withdrawn_today),
+            }
+
         balances = get_balances_for_members([member_profile_id], active_cycle)
         bal = balances.get(member_profile_id)
         if not bal:
             return None
+
+        deposits = (
+            SavingsEntry.objects.filter(member_id=member_profile_id, cycle=active_cycle)
+            .aggregate(total=Sum('amount'))['total']
+            or Decimal('0.00')
+        )
+        withdrawals = (
+            Withdrawal.objects.filter(member_id=member_profile_id, cycle=active_cycle)
+            .aggregate(total=Sum('amount'))['total']
+            or Decimal('0.00')
+        )
         return {
             'total_balance': float(bal.total.amount),
             'this_month': float(bal.this_month.amount),
             'brought_forward': float(bal.brought_forward.amount),
+            'deposits': float(deposits),
+            'withdrawals': float(withdrawals),
+            'received_today': float(received_today),
+            'withdrawn_today': float(withdrawn_today),
         }
     except Exception:
         logger.exception(
@@ -311,30 +363,31 @@ def emit_chat_message_created(
     membership_id: str,
     member_name: str,
     sender_role: str,
-    sender_id: Optional[str],
+    sender_id: Optional[int | str],
     sender_name: str,
     text: str,
     date_label: str,
     created_at: str,
+    is_read: bool = False,
 ) -> None:
     """Publish chat_message_created to BOTH the member and the admins group."""
     data = {
         'id': str(message_id),
-        'member_id': member_profile_id,
+        'member_id': int(member_profile_id),
         'membership_id': membership_id,
         'member_name': member_name,
         'sender_role': sender_role,
         'sender_id': sender_id,
         'sender_name': sender_name,
         'text': text,
-        'is_read': False,
+        'is_read': bool(is_read),
         'date_label': date_label,
-        'created_at': created_at,
+        'created_at': _serialize_scalar(created_at),
     }
     publish_event(
         event_type='chat_message_created',
         data=data,
-        user_ids=(member_user_id,) if member_user_id else (),
+        user_ids=(int(member_user_id),) if member_user_id is not None else (),
         include_admins=True,
     )
 

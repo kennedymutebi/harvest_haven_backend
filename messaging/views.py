@@ -199,7 +199,7 @@ class MobileMessagesView(MobileAuthAPIView):
                     membership_id=profile.membership_id,
                     member_name=member_name,
                     sender_role='member',
-                    sender_id=str(request.user.pk),
+                    sender_id=request.user.pk,
                     sender_name=member_name,
                     text=created.text,
                     date_label=created.date_label,

@@ -30,7 +30,10 @@ from harvest_haven.schema_serializers import (
     MobileTargetUpdateRequestDocSerializer,
     TargetItemDocSerializer,
 )
-from targets.infrastructure import DjangoTargetRepository
+from targets.infrastructure import (
+    DjangoTargetRepository,
+    reconcile_and_notify_reached_targets,
+)
 from realtime.events import emit_target_event
 from targets_domain.policies import (
     InsufficientEarmarkBalanceError,
@@ -138,24 +141,30 @@ class MobileTargetsListCreateView(MobileAuthAPIView):
             )
         try:
             target_date = _parse_optional_iso_date(request.data.get('target_date'))
-            created = CreateTargetUseCase(DjangoTargetRepository()).execute(
-                member_profile_id=request.user.profile.id,
-                name=request.data.get('name'),
-                target_amount=request.data.get('target_amount'),
-                category=request.data.get('category', 'general'),
-                target_date=target_date,
-                is_priority=request.data.get('is_priority', False),
-                is_draft=request.data.get('is_draft', False),
-            )
+            with transaction.atomic():
+                created = CreateTargetUseCase(DjangoTargetRepository()).execute(
+                    member_profile_id=request.user.profile.id,
+                    name=request.data.get('name'),
+                    target_amount=request.data.get('target_amount'),
+                    category=request.data.get('category', 'general'),
+                    target_date=target_date,
+                    is_priority=request.data.get('is_priority', False),
+                    is_draft=request.data.get('is_draft', False),
+                )
+                formatted = _format_target(created)
+                emit_target_event(
+                    'created',
+                    member_user_id=request.user.pk,
+                    target_data=formatted,
+                )
+                if not created.is_draft:
+                    reconcile_and_notify_reached_targets(
+                        request.user.profile.id,
+                        broadcast=True,
+                        skip_broadcast_target_id=int(created.id),
+                    )
         except TargetValidationError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-
-        formatted = _format_target(created)
-        emit_target_event(
-            'created',
-            member_user_id=request.user.pk,
-            target_data=formatted,
-        )
 
         return Response(formatted, status=status.HTTP_201_CREATED)
 
@@ -192,22 +201,28 @@ class MobileTargetDetailView(MobileAuthAPIView):
             if 'is_draft' in request.data:
                 kwargs['is_draft'] = request.data['is_draft']
 
-            updated = UpdateTargetUseCase(DjangoTargetRepository()).execute(
-                member_profile_id=request.user.profile.id,
-                target_id=target_id,
-                **kwargs,
-            )
+            with transaction.atomic():
+                updated = UpdateTargetUseCase(DjangoTargetRepository()).execute(
+                    member_profile_id=request.user.profile.id,
+                    target_id=target_id,
+                    **kwargs,
+                )
+                formatted = _format_target(updated)
+                emit_target_event(
+                    'updated',
+                    member_user_id=request.user.pk,
+                    target_data=formatted,
+                )
+                if not updated.is_draft:
+                    reconcile_and_notify_reached_targets(
+                        request.user.profile.id,
+                        broadcast=True,
+                        skip_broadcast_target_id=int(updated.id),
+                    )
         except TargetNotFoundError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_404_NOT_FOUND)
         except TargetValidationError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-
-        formatted = _format_target(updated)
-        emit_target_event(
-            'updated',
-            member_user_id=request.user.pk,
-            target_data=formatted,
-        )
 
         return Response(formatted, status=status.HTTP_200_OK)
 
@@ -222,18 +237,23 @@ class MobileTargetDetailView(MobileAuthAPIView):
     )
     def delete(self, request, target_id: int):
         try:
-            result = DeleteOrArchiveTargetUseCase(DjangoTargetRepository()).execute(
-                member_profile_id=request.user.profile.id,
-                target_id=target_id,
-            )
+            with transaction.atomic():
+                result = DeleteOrArchiveTargetUseCase(DjangoTargetRepository()).execute(
+                    member_profile_id=request.user.profile.id,
+                    target_id=target_id,
+                )
+                emit_target_event(
+                    'deleted',
+                    member_user_id=request.user.pk,
+                    target_data={'id': str(result.target_id), 'action': result.action},
+                )
+                if result.action == 'archived':
+                    reconcile_and_notify_reached_targets(
+                        request.user.profile.id,
+                        broadcast=True,
+                    )
         except TargetNotFoundError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_404_NOT_FOUND)
-
-        emit_target_event(
-            'deleted',
-            member_user_id=request.user.pk,
-            target_data={'id': str(result.target_id), 'action': result.action},
-        )
 
         if result.action == 'deleted':
             return Response(status=status.HTTP_204_NO_CONTENT)

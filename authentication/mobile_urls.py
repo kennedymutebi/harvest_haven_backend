@@ -7,6 +7,7 @@ from authentication.mobile_views import (
     MobileForgotPasswordView,
     MobileLoginView,
     MobileLogoutView,
+    MobileProfilePhotoView,
     MobileProfileView,
     MobileRegisterView,
     MobileResetPasswordView,
@@ -24,4 +25,5 @@ urlpatterns = [
     path('auth/reset-password/', MobileResetPasswordView.as_view(), name='mobile-reset-password'),
     path('auth/change-password/', MobileChangePasswordView.as_view(), name='mobile-change-password'),
     path('profile/', MobileProfileView.as_view(), name='mobile-profile'),
+    path('profile/photo/', MobileProfilePhotoView.as_view(), name='mobile-profile-photo'),
 ]

@@ -6,6 +6,7 @@ Zero Django or DRF imports.
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal
 from typing import Optional
 
 from .entities import (
@@ -15,14 +16,12 @@ from .entities import (
     TargetsOverviewSnapshot,
 )
 from .policies import (
-    InsufficientEarmarkBalanceError,
     TargetNotFoundError,
     TargetValidationError,
-    apply_available_balance_cap,
+    allocate_balance_to_targets,
     to_target_view,
     to_whole_ugx,
     validate_category,
-    validate_contribution_note,
     validate_status_filter,
     validate_target_name,
     validate_whole_ugx_input,
@@ -42,9 +41,10 @@ class ListMemberTargetsUseCase:
         self, *, member_profile_id: int, status_filter: Optional[str] = "all"
     ) -> TargetsOverviewSnapshot:
         status_mode = validate_status_filter(status_filter)
-        available = max(
-            0, to_whole_ugx(self._repo.get_member_available_balance(member_profile_id=member_profile_id))
+        raw_available = self._repo.get_member_available_balance(
+            member_profile_id=member_profile_id
         )
+        available = max(0, to_whole_ugx(raw_available))
         unread = self._repo.get_member_unread_notifications(
             member_profile_id=member_profile_id
         )
@@ -55,19 +55,19 @@ class ListMemberTargetsUseCase:
         published = [r for r in all_rows if not r.is_draft]
         drafts = [r for r in all_rows if r.is_draft]
 
-        allocations = apply_available_balance_cap(
-            active_targets=published, available_balance=available
+        decimal_allocs = allocate_balance_to_targets(
+            active_targets=published, available_balance=raw_available
         )
-        total_earmarked = sum(max(0, r.stored_saved_amount) for r in published)
+        total_earmarked = to_whole_ugx(sum(decimal_allocs.values(), Decimal("0")))
 
         ordered_published = sorted(
             published, key=lambda r: (not r.is_priority, r.created_at, r.target_id)
         )
         target_views = []
         for r in ordered_published:
-            eff_saved, underfunded = allocations[r.target_id]
+            eff_saved = to_whole_ugx(decimal_allocs.get(r.target_id, Decimal("0")))
             view = to_target_view(
-                r, effective_saved=eff_saved, is_underfunded=underfunded
+                r, effective_saved=eff_saved, is_underfunded=False
             )
             if status_mode == "in_progress" and view.is_completed:
                 continue
@@ -127,7 +127,24 @@ class CreateTargetUseCase:
             is_priority=is_priority,
             is_draft=is_draft,
         )
-        return to_target_view(created, effective_saved=0, is_underfunded=False)
+        if created.is_draft:
+            return to_target_view(created, effective_saved=0, is_underfunded=False)
+
+        raw_available = self._repo.get_member_available_balance(
+            member_profile_id=member_profile_id
+        )
+        published = [
+            r
+            for r in self._repo.list_non_archived_for_member(
+                member_profile_id=member_profile_id
+            )
+            if not r.is_draft
+        ]
+        decimal_allocs = allocate_balance_to_targets(
+            active_targets=published, available_balance=raw_available
+        )
+        eff_saved = to_whole_ugx(decimal_allocs.get(created.target_id, Decimal("0")))
+        return to_target_view(created, effective_saved=eff_saved, is_underfunded=False)
 
 
 class UpdateTargetUseCase:
@@ -194,8 +211,8 @@ class UpdateTargetUseCase:
         if updated.is_draft:
             return to_target_view(updated, effective_saved=0, is_underfunded=False)
 
-        available = max(
-            0, to_whole_ugx(self._repo.get_member_available_balance(member_profile_id=member_profile_id))
+        raw_available = self._repo.get_member_available_balance(
+            member_profile_id=member_profile_id
         )
         published = [
             r
@@ -204,12 +221,12 @@ class UpdateTargetUseCase:
             )
             if not r.is_draft
         ]
-        allocations = apply_available_balance_cap(
-            active_targets=published, available_balance=available
+        decimal_allocs = allocate_balance_to_targets(
+            active_targets=published, available_balance=raw_available
         )
-        eff_saved, underfunded = allocations.get(updated.target_id, (0, False))
+        eff_saved = to_whole_ugx(decimal_allocs.get(updated.target_id, Decimal("0")))
         return to_target_view(
-            updated, effective_saved=eff_saved, is_underfunded=underfunded
+            updated, effective_saved=eff_saved, is_underfunded=False
         )
 
 
@@ -241,10 +258,8 @@ class DeleteOrArchiveTargetUseCase:
 
 
 class ContributeToTargetUseCase:
-    """Add a virtual earmark contribution to a published active target.
-
-    NEVER touches SavingsEntry, Withdrawal, FIFO, or charges. Enforces:
-      amount <= available_balance - total_earmarked_across_active_targets
+    """Manual target contributions are retired; targets are funded deterministically
+    from the member's available balance (priority first, then oldest first).
     """
 
     def __init__(self, repo: TargetRepository):
@@ -255,70 +270,15 @@ class ContributeToTargetUseCase:
         *,
         member_profile_id: int,
         target_id: int,
-        amount: object,
+        amount: object = None,
         note: object = None,
     ) -> ContributionResult:
-        clean_amount = validate_whole_ugx_input(
-            amount, field_name="amount", allow_zero=False
-        )
-        clean_note = validate_contribution_note(note)
-
         target = self._repo.get_for_member(
             member_profile_id=member_profile_id, target_id=target_id
         )
         if target is None or target.is_archived:
             raise TargetNotFoundError("Target not found.")
-        if target.is_draft:
-            raise TargetValidationError(
-                "Cannot contribute to a draft target. Publish it first."
-            )
-
-        available = max(
-            0, to_whole_ugx(self._repo.get_member_available_balance(member_profile_id=member_profile_id))
-        )
-        active_published = [
-            r
-            for r in self._repo.list_non_archived_for_member(
-                member_profile_id=member_profile_id
-            )
-            if not r.is_draft
-        ]
-        already_earmarked = sum(max(0, r.stored_saved_amount) for r in active_published)
-        available_to_earmark = max(0, available - already_earmarked)
-
-        if clean_amount > available_to_earmark:
-            raise InsufficientEarmarkBalanceError(
-                f"Contribution of UGX {clean_amount:,} exceeds available unearmarked "
-                f"balance of UGX {available_to_earmark:,}."
-            )
-
-        contribution, updated_target = self._repo.add_contribution(
-            member_profile_id=member_profile_id,
-            target_id=target_id,
-            amount=clean_amount,
-            note=clean_note,
-        )
-
-        # Recompute capped view after contribution
-        refreshed_published = [
-            r
-            for r in self._repo.list_non_archived_for_member(
-                member_profile_id=member_profile_id
-            )
-            if not r.is_draft
-        ]
-        allocations = apply_available_balance_cap(
-            active_targets=refreshed_published, available_balance=available
-        )
-        eff_saved, underfunded = allocations.get(
-            updated_target.target_id, (updated_target.stored_saved_amount, False)
-        )
-        view = to_target_view(
-            updated_target, effective_saved=eff_saved, is_underfunded=underfunded
-        )
-        new_available_to_earmark = max(0, available_to_earmark - clean_amount)
-        return ContributionResult(
-            contribution=contribution,
-            target=view,
-            available_to_earmark=new_available_to_earmark,
+        raise TargetValidationError(
+            "Targets are funded automatically from your available balance; "
+            "manual contributions are no longer required."
         )

@@ -18,6 +18,7 @@ these run in well under a second per test.
 
 from datetime import date
 from decimal import Decimal
+from unittest.mock import patch
 
 from django.test import TestCase
 from rest_framework.test import APIClient
@@ -129,9 +130,17 @@ class CycleEndpointsTest(SavingsEndpointTestCase):
 
 class SavingsEntryEndpointsTest(SavingsEndpointTestCase):
     def test_list_entries(self):
-        resp = self.client.get('/api/savings/')
-        self.assertEqual(resp.status_code, status.HTTP_200_OK)
-        self.assertEqual(len(resp.data), 2)
+        # Server-side default returns only the current Africa/Kampala month (August -> 1 entry)
+        with patch('django.utils.timezone.localdate', return_value=date(2026, 8, 15)):
+            resp_default = self.client.get('/api/savings/')
+        self.assertEqual(resp_default.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(resp_default.data), 1)
+        self.assertEqual(resp_default.data[0]['date'], '2026-08-05')
+
+        # Explicit date range returns both July and August entries
+        resp_range = self.client.get('/api/savings/?from=2026-07-01&to=2026-08-31')
+        self.assertEqual(resp_range.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(resp_range.data), 2)
 
     def test_create_entry_goes_to_active_cycle(self):
         resp = self.client.post('/api/savings/', {
@@ -191,9 +200,17 @@ class WithdrawalEndpointsTest(SavingsEndpointTestCase):
         self.client.post('/api/savings/withdrawals/', {
             'member': self.member.id, 'amount': '5000', 'date': '2026-08-15',
         })
-        resp = self.client.get('/api/savings/withdrawals/')
+        with patch('django.utils.timezone.localdate', return_value=date(2026, 8, 20)):
+            resp = self.client.get('/api/savings/withdrawals/')
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertEqual(len(resp.data), 1)
+
+        # Next month hides August withdrawal unless explicit range is requested
+        with patch('django.utils.timezone.localdate', return_value=date(2026, 9, 1)):
+            resp_next = self.client.get('/api/savings/withdrawals/')
+            resp_explicit = self.client.get('/api/savings/withdrawals/?from=2026-08-01&to=2026-08-31')
+        self.assertEqual(len(resp_next.data), 0)
+        self.assertEqual(len(resp_explicit.data), 1)
 
 
 class MemberBalanceEndpointsTest(SavingsEndpointTestCase):

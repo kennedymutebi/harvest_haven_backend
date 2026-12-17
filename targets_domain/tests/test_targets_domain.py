@@ -13,10 +13,11 @@ from typing import Dict, List, Optional, Tuple
 
 from targets_domain.entities import ContributionRecord, TargetCategory, TargetRecord
 from targets_domain.policies import (
-    InsufficientEarmarkBalanceError,
     TargetNotFoundError,
     TargetValidationError,
+    allocate_balance_to_targets,
     apply_available_balance_cap,
+    compute_progress,
     select_dashboard_primary_target,
     validate_whole_ugx_input,
 )
@@ -199,8 +200,16 @@ class TargetsDomainTest(unittest.TestCase):
         self.assertEqual(res_arch.action, "archived")
         self.assertTrue(self.repo.targets[int(pub.id)].is_archived)
 
-    def test_contribution_ceiling_completion_and_underfunded_capping(self):
-        t1 = CreateTargetUseCase(self.repo).execute(
+    def test_deterministic_decimal_allocation_priority_then_oldest_and_overflow_zero(self):
+        # Create non-priority oldest first, then priority, then another non-priority, then overflow
+        t_reg1 = CreateTargetUseCase(self.repo).execute(
+            member_profile_id=1,
+            name="Regular Oldest",
+            target_amount=50000,
+            category="general",
+            is_priority=False,
+        )
+        t_prio1 = CreateTargetUseCase(self.repo).execute(
             member_profile_id=1,
             name="School Fees",
             target_amount=60000,
@@ -208,66 +217,100 @@ class TargetsDomainTest(unittest.TestCase):
             target_date=date(2026, 12, 1),
             is_priority=True,
         )
-        t2 = CreateTargetUseCase(self.repo).execute(
+        t_reg2 = CreateTargetUseCase(self.repo).execute(
             member_profile_id=1,
             name="Emergency Fund",
-            target_amount=50000,
+            target_amount=40000,
             category="emergency",
             is_priority=False,
         )
-
-        # Earmark 60k to t1 -> completed! 40k left to earmark
-        c1 = ContributeToTargetUseCase(self.repo).execute(
-            member_profile_id=1, target_id=int(t1.id), amount=60000, note="Term 3"
+        t_overflow = CreateTargetUseCase(self.repo).execute(
+            member_profile_id=1,
+            name="Vacation",
+            target_amount=30000,
+            category="general",
+            is_priority=False,
         )
-        self.assertTrue(c1.target.is_completed)
-        self.assertEqual(c1.available_to_earmark, 40000)
 
-        # Attempting to earmark 45k to t2 exceeds remaining 40k ceiling!
-        with self.assertRaises(InsufficientEarmarkBalanceError):
+        # Available balance = 100,000.00:
+        # Priority (School Fees, 60k) -> 60,000 (100%)
+        # Regular Oldest (50k)        -> 40,000 (80%)
+        # Emergency Fund (40k)        -> 0 (0%)
+        # Vacation (30k)              -> 0 (0%)
+        allocs = allocate_balance_to_targets(
+            active_targets=tuple(self.repo.targets.values()),
+            available_balance=Decimal("100000.00"),
+        )
+        self.assertEqual(allocs[int(t_prio1.id)], Decimal("60000.00"))
+        self.assertEqual(allocs[int(t_reg1.id)], Decimal("40000.00"))
+        self.assertEqual(allocs[int(t_reg2.id)], Decimal("0"))
+        self.assertEqual(allocs[int(t_overflow.id)], Decimal("0"))
+        self.assertEqual(sum(allocs.values(), Decimal("0")), Decimal("100000.00"))
+
+        # Check exact Decimal precision with fractional UGX balance
+        frac_allocs = allocate_balance_to_targets(
+            active_targets=tuple(self.repo.targets.values()),
+            available_balance=Decimal("60000.75"),
+        )
+        self.assertEqual(frac_allocs[int(t_prio1.id)], Decimal("60000"))
+        self.assertEqual(frac_allocs[int(t_reg1.id)], Decimal("0.75"))
+        self.assertEqual(frac_allocs[int(t_reg2.id)], Decimal("0"))
+        self.assertEqual(
+            compute_progress(saved_amount=Decimal("30000"), target_amount=Decimal("60000")),
+            0.5,
+        )
+
+        # Manual contributions are rejected with a clear message
+        with self.assertRaises(TargetValidationError) as ctx:
             ContributeToTargetUseCase(self.repo).execute(
-                member_profile_id=1, target_id=int(t2.id), amount=45000
+                member_profile_id=1, target_id=int(t_prio1.id), amount=10000
             )
+        self.assertIn("funded automatically", str(ctx.exception).lower())
 
-        # Earmark 40k to t2 -> total earmarked == 100k == available
-        c2 = ContributeToTargetUseCase(self.repo).execute(
-            member_profile_id=1, target_id=int(t2.id), amount=40000
-        )
-        self.assertEqual(c2.available_to_earmark, 0)
-
-        # Simulate a later withdrawal dropping available balance to 70,000!
-        self.repo.available_by_member[1] = Decimal("70000.00")
-
-        # Stored contributions MUST NOT change!
-        self.assertEqual(self.repo.targets[int(t1.id)].stored_saved_amount, 60000)
-        self.assertEqual(self.repo.targets[int(t2.id)].stored_saved_amount, 40000)
-
-        # Overview caps saved_amount deterministically (priority t1 gets 60k, t2 capped at 10k & flagged underfunded!)
+        # Overview lists priority first, then oldest first, with exact saved_amount
         overview = ListMemberTargetsUseCase(self.repo).execute(member_profile_id=1)
+        self.assertEqual(
+            [t.id for t in overview.targets],
+            [t_prio1.id, t_reg1.id, t_reg2.id, t_overflow.id],
+        )
         by_id = {t.id: t for t in overview.targets}
-        self.assertEqual(by_id[t1.id].saved_amount, 60000)
-        self.assertFalse(by_id[t1.id].is_underfunded)
-        self.assertEqual(by_id[t2.id].saved_amount, 10000)
-        self.assertTrue(by_id[t2.id].is_underfunded)
-        self.assertEqual(sum(t.saved_amount for t in overview.targets), 70000)
+        self.assertEqual(by_id[t_prio1.id].saved_amount, 60000)
+        self.assertTrue(by_id[t_prio1.id].is_completed)
+        self.assertEqual(by_id[t_prio1.id].progress, 1.0)
+        self.assertEqual(by_id[t_reg1.id].saved_amount, 40000)
+        self.assertEqual(by_id[t_reg1.id].progress, 0.8)
+        self.assertEqual(by_id[t_reg2.id].saved_amount, 0)
+        self.assertEqual(by_id[t_overflow.id].saved_amount, 0)
+        self.assertEqual(overview.total_earmarked, 100000)
 
-        # Status filter works on capped saved_amount
+        # Status filter works on deterministic allocation
         completed_only = ListMemberTargetsUseCase(self.repo).execute(
             member_profile_id=1, status_filter="completed"
         )
-        self.assertEqual([t.id for t in completed_only.targets], [t1.id])
+        self.assertEqual([t.id for t in completed_only.targets], [t_prio1.id])
 
-        # Dashboard selects priority target with capped progress
+        # Simulate withdrawal dropping balance from 100k -> 30k: percentages drop, nothing deleted
+        self.repo.available_by_member[1] = Decimal("30000.00")
+        after_wd = ListMemberTargetsUseCase(self.repo).execute(member_profile_id=1)
+        self.assertEqual(len(after_wd.targets), 4)
+        after_by_id = {t.id: t for t in after_wd.targets}
+        self.assertEqual(after_by_id[t_prio1.id].saved_amount, 30000)
+        self.assertEqual(after_by_id[t_prio1.id].progress, 0.5)
+        self.assertFalse(after_by_id[t_prio1.id].is_completed)
+        self.assertEqual(after_by_id[t_reg1.id].saved_amount, 0)
+        self.assertEqual(after_by_id[t_reg1.id].progress, 0.0)
+
+        # Dashboard selects priority target with deterministic progress
         name, prog = select_dashboard_primary_target(
             active_targets=tuple(self.repo.targets.values()),
-            available_balance=30000,
+            available_balance=Decimal("30000.00"),
         )
         self.assertEqual(name, "School Fees")
-        self.assertEqual(prog, 0.5)  # 30k / 60k capped!
+        self.assertEqual(prog, 0.5)
 
         # Empty fallback
         self.assertEqual(
-            select_dashboard_primary_target(active_targets=(), available_balance=10000),
+            select_dashboard_primary_target(active_targets=(), available_balance=Decimal("10000")),
             ("", 0.0),
         )
 

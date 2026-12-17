@@ -33,6 +33,7 @@ class TargetRecord:
     is_draft: bool
     is_archived: bool
     created_at: datetime
+    reached_notified_at: Optional[datetime] = None
 
 
 @dataclass(frozen=True)

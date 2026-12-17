@@ -350,7 +350,8 @@ class GoldenAPIBaselineTest(TestCase):
     # Dashboard endpoints
     # ------------------------------------------------------------------
 
-    def test_dashboard_endpoints_golden_shape(self):
+    @patch('django.utils.timezone.localdate', return_value=date(2026, 8, 10))
+    def test_dashboard_endpoints_golden_shape(self, _mock_today):
         stats_resp = self.client.get('/api/dashboard/stats/')
         self.assertEqual(stats_resp.status_code, status.HTTP_200_OK)
         self.assertEqual(
@@ -386,7 +387,8 @@ class GoldenAPIBaselineTest(TestCase):
     # Savings, Withdrawals, Profit & Report JSON endpoints
     # ------------------------------------------------------------------
 
-    def test_savings_entries_and_withdrawals_golden_shape(self):
+    @patch('django.utils.timezone.localdate', return_value=date(2026, 8, 10))
+    def test_savings_entries_and_withdrawals_golden_shape(self, _mock_today):
         entries_resp = self.client.get('/api/savings/')
         self.assertEqual(entries_resp.status_code, status.HTTP_200_OK)
         self.assertEqual(

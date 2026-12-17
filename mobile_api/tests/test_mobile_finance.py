@@ -197,11 +197,16 @@ class MobileAdminParityTest(Stage2FinanceBaseTestCase):
         self.assertEqual(d['charges'], int(ad['monthly_charge']))
         self.assertEqual(d['charges'], int(admin_profit.data['charge']))
 
-        # 5. Ledgers parity with lifetime totals
-        self.assertEqual(mob_savings.data['total_amount'], 260000)
-        self.assertEqual(mob_savings.data['total_amount'], int(ad['total_lifetime']))
+        # 5. Ledgers default server-side to current Africa/Kampala month (Oct 2026)
+        #    and honor explicit ?from=&to= for wider ranges.
+        self.assertEqual(mob_savings.data['total_amount'], 80000)
         self.assertEqual(mob_withdrawals.data['total_amount'], 130000)
-        self.assertEqual(mob_withdrawals.data['total_amount'], int(ad['total_withdrawn_lifetime']))
+        mob_savings_all = self.client_a.get('/api/mobile/savings/?from=2026-08-01&to=2026-10-31')
+        self.assertEqual(mob_savings_all.data['total_amount'], 260000)
+        self.assertEqual(mob_savings_all.data['total_amount'], int(ad['total_lifetime']))
+        mob_wd_all = self.client_a.get('/api/mobile/withdrawals/?from=2026-08-01&to=2026-10-31')
+        self.assertEqual(mob_wd_all.data['total_amount'], 130000)
+        self.assertEqual(mob_wd_all.data['total_amount'], int(ad['total_withdrawn_lifetime']))
 
         # 6. Monthly history parity with Admin MemberSavingsHistoryView & member_statement_json
         mob_months = mob_hist_m.data['results']
@@ -274,8 +279,10 @@ class MobileAdminParityTest(Stage2FinanceBaseTestCase):
         self.assertEqual(d['charges'], int(ad['monthly_charge']))
         self.assertEqual(d['charges'], int(admin_profit.data['charge']))
 
-        self.assertEqual(mob_savings.data['total_amount'], 115000)
-        self.assertEqual(mob_savings.data['total_amount'], int(ad['total_lifetime']))
+        self.assertEqual(mob_savings.data['total_amount'], 65000)
+        mob_savings_all_b = self.client_b.get('/api/mobile/savings/?from=2026-08-01&to=2026-10-31')
+        self.assertEqual(mob_savings_all_b.data['total_amount'], 115000)
+        self.assertEqual(mob_savings_all_b.data['total_amount'], int(ad['total_lifetime']))
         self.assertEqual(mob_withdrawals.data['total_amount'], 70000)
         self.assertEqual(mob_withdrawals.data['total_amount'], int(ad['total_withdrawn_lifetime']))
 
@@ -286,7 +293,8 @@ class MobileAdminParityTest(Stage2FinanceBaseTestCase):
 
 
 class MobileFinanceSecurityAndIsolationTest(Stage2FinanceBaseTestCase):
-    def test_member_a_cannot_read_member_b_data_even_with_member_id_query_param(self):
+    @patch('django.utils.timezone.localdate', return_value=date(2026, 10, 5))
+    def test_member_a_cannot_read_member_b_data_even_with_member_id_query_param(self, _mock_today):
         b_saving_ids = {
             str(pk) for pk in SavingsEntry.objects.filter(member=self.member_b).values_list('id', flat=True)
         }
@@ -306,7 +314,7 @@ class MobileFinanceSecurityAndIsolationTest(Stage2FinanceBaseTestCase):
 
         sav_a = self.client_a.get(f'/api/mobile/savings/?member_id={self.member_b.id}')
         self.assertEqual(sav_a.status_code, status.HTTP_200_OK)
-        self.assertEqual(sav_a.data['total_amount'], 260000)
+        self.assertEqual(sav_a.data['total_amount'], 80000)
         self.assertTrue(b_saving_ids.isdisjoint({e['id'] for e in sav_a.data['entries']}))
 
         wd_a = self.client_a.get(f'/api/mobile/withdrawals/?member_id={self.member_b.id}')
@@ -374,11 +382,27 @@ class MobileTimezoneFiltersAndContractTest(Stage2FinanceBaseTestCase):
         self.assertIsNotNone(filtered.data['next'])
         self.assertIsNone(filtered.data['previous'])
 
-        # Transactions type filter
-        only_wd = self.client_a.get('/api/mobile/transactions/?type=withdrawal')
+        # Transactions type filter (with current month pinned to Oct 2026)
+        with patch('django.utils.timezone.localdate', return_value=date(2026, 10, 5)):
+            only_wd = self.client_a.get('/api/mobile/transactions/?type=withdrawal')
         self.assertEqual(only_wd.status_code, status.HTTP_200_OK)
         self.assertEqual(only_wd.data['count'], 2)
         self.assertTrue(all(e['type'] == 'withdrawal' for e in only_wd.data['entries']))
+
+        # Server-side Africa/Kampala current-month default excludes earlier months
+        # 2026-09-30 21:30 UTC == 2026-10-01 00:30 Africa/Kampala (already October!)
+        oct1_eat = datetime(2026, 9, 30, 21, 30, 0, tzinfo=dt_timezone.utc)
+        with patch('django.utils.timezone.now', return_value=oct1_eat):
+            def_sav = self.client_a.get('/api/mobile/savings/')
+            def_tx = self.client_a.get('/api/mobile/transactions/')
+            past_month = self.client_a.get('/api/mobile/savings/?month=2026-08')
+        self.assertEqual(def_sav.status_code, status.HTTP_200_OK)
+        self.assertTrue(all(e['date'].startswith('2026-10-') for e in def_sav.data['entries']))
+        self.assertEqual(def_sav.data['total_amount'], 80000)
+        self.assertTrue(all(e['date'].startswith('2026-10-') for e in def_tx.data['entries']))
+        self.assertEqual(past_month.status_code, status.HTTP_200_OK)
+        self.assertEqual(past_month.data['total_amount'], 100000)
+        self.assertTrue(all(e['date'].startswith('2026-08-') for e in past_month.data['entries']))
 
         # Invalid query params -> 400
         for bad_url in (

@@ -1,15 +1,21 @@
-from datetime import timedelta
+from datetime import date as dt_date, timedelta
 from decimal import Decimal
 
 from django.db.models import Count, F, Q, Sum
 from django.db.models.functions import TruncDay, TruncMonth
 from django.utils import timezone
+from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from authentication.models import MemberProfile
 from authentication.permissions import IsAdminRole
+from mobile_finance_domain.policies import (
+    InvalidQueryError,
+    month_bounds_for_date,
+    parse_month_string,
+)
 from savings.infrastructure import get_balances_for_members, get_cycle_total_profit
 from savings.models import SavingsCycle, SavingsEntry, Withdrawal
 
@@ -66,7 +72,7 @@ class DashboardView(APIView):
     def get(self, request):
         active_cycle = SavingsCycle.objects.filter(status='active').first()
         active_members = MemberProfile.objects.filter(is_active_member=True).count()
-        current_month_start = timezone.now().replace(
+        current_month_start = timezone.localtime().replace(
             day=1, hour=0, minute=0, second=0, microsecond=0
         )
         new_members = MemberProfile.objects.filter(
@@ -219,26 +225,48 @@ class WeeklyDepositView(APIView):
 
 
 class RecentTransactionsView(APIView):
-    """Recent transactions list (last 10 deposits + withdrawals combined)"""
+    """Recent transactions list (last 10 deposits + withdrawals in current Africa/Kampala month by default)"""
 
     permission_classes = [IsAuthenticated, IsAdminRole]
 
     def get(self, request):
-        active_cycle = SavingsCycle.objects.filter(status='active').first()
+        month_raw = request.query_params.get('month')
+        from_raw = request.query_params.get('from')
+        to_raw = request.query_params.get('to')
 
-        if not active_cycle:
-            return Response([])
+        date_from = None
+        date_to = None
+        try:
+            if from_raw and str(from_raw).strip():
+                date_from = dt_date.fromisoformat(str(from_raw).strip())
+            if to_raw and str(to_raw).strip():
+                date_to = dt_date.fromisoformat(str(to_raw).strip())
+            if month_raw and str(month_raw).strip():
+                m_from, m_to = parse_month_string(month_raw)
+                date_from = date_from or m_from
+                date_to = date_to or m_to
+            if date_from and date_to and date_from > date_to:
+                return Response(
+                    {'error': "'from' date cannot be after 'to' date."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        except (ValueError, InvalidQueryError) as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
-        deposits = (
-            SavingsEntry.objects.filter(cycle=active_cycle)
-            .select_related('member__user')
-            .order_by('-date', '-created_at')[:10]
-        )
-        withdrawals = (
-            Withdrawal.objects.filter(cycle=active_cycle)
-            .select_related('member__user')
-            .order_by('-date', '-created_at')[:10]
-        )
+        if date_from is None and date_to is None:
+            date_from, date_to = month_bounds_for_date(timezone.localdate())
+
+        deposits_qs = SavingsEntry.objects.select_related('member__user')
+        withdrawals_qs = Withdrawal.objects.select_related('member__user')
+        if date_from is not None:
+            deposits_qs = deposits_qs.filter(date__gte=date_from)
+            withdrawals_qs = withdrawals_qs.filter(date__gte=date_from)
+        if date_to is not None:
+            deposits_qs = deposits_qs.filter(date__lte=date_to)
+            withdrawals_qs = withdrawals_qs.filter(date__lte=date_to)
+
+        deposits = deposits_qs.order_by('-date', '-created_at')[:10]
+        withdrawals = withdrawals_qs.order_by('-date', '-created_at')[:10]
 
         combined = []
         for txn in deposits:

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
+from unittest.mock import patch
 
 from asgiref.sync import async_to_sync, sync_to_async
 from channels.testing import WebsocketCommunicator
+from django.core.cache import cache
 from django.db import transaction
 from django.test import TransactionTestCase
 from django.utils import timezone
@@ -299,6 +301,76 @@ class RealtimeWebSocketTests(TransactionTestCase):
 
         async_to_sync(_run)()
 
+    def test_admin_reply_delivers_chat_and_notification_to_member_user_group_with_distinct_ids(self):
+        """Admin reply must target user_<member.user_id> (not profile_id) and deliver chat + alert."""
+        # Create extra admin users first so the new member's user.pk != profile.pk
+        _create_admin(username='extra_admin_1', email='extra1@example.com')
+        _create_admin(username='extra_admin_2', email='extra2@example.com')
+        member_user, member_profile = _create_member(
+            username='distinct_member', first_name='Grace', last_name='Nambi'
+        )
+        self.assertNotEqual(member_user.pk, member_profile.pk)
+
+        token_member = self._token(member_user)
+        token_other = self._token(self.member_b)
+        token_admin = self._token(self.admin)
+
+        admin_client = APIClient()
+        admin_client.credentials(HTTP_AUTHORIZATION=f'Bearer {token_admin}')
+        member_client = APIClient()
+        member_client.credentials(HTTP_AUTHORIZATION=f'Bearer {token_member}')
+
+        async def _run():
+            comm_member = WebsocketCommunicator(application, f'/ws/realtime/?token={token_member}')
+            comm_other = WebsocketCommunicator(application, f'/ws/realtime/?token={token_other}')
+            self.assertTrue((await comm_member.connect())[0])
+            self.assertTrue((await comm_other.connect())[0])
+            hello = await comm_member.receive_json_from()
+            self.assertEqual(hello['data']['user_id'], member_user.pk)
+            self.assertEqual(hello['data']['member_profile_id'], member_profile.pk)
+            await comm_other.receive_json_from()
+
+            res = await sync_to_async(admin_client.post)(
+                f'/api/messages/conversations/{member_profile.pk}/reply/',
+                {'text': 'Your deposit is verified!'},
+                format='json',
+            )
+            self.assertEqual(res.status_code, 201)
+
+            received = [
+                await comm_member.receive_json_from(),
+                await comm_member.receive_json_from(),
+            ]
+            by_type = {ev['type']: ev for ev in received}
+            self.assertEqual(set(by_type.keys()), {'chat_message_created', 'notification_created'})
+
+            chat_ev = by_type['chat_message_created']
+            self.assertEqual(chat_ev['data']['sender_role'], 'admin')
+            self.assertEqual(chat_ev['data']['member_id'], member_profile.pk)
+            self.assertEqual(chat_ev['data']['text'], 'Your deposit is verified!')
+            self.assertFalse(chat_ev['data']['is_read'])
+            self.assertTrue(chat_ev['data']['created_at'])
+
+            notif_ev = by_type['notification_created']
+            self.assertEqual(notif_ev['data']['category'], 'alert')
+            self.assertEqual(notif_ev['data']['unread_count'], 1)
+            self.assertIn('Your deposit is verified!', notif_ev['data']['body'])
+
+            # Other member must receive nothing
+            self.assertTrue(await comm_other.receive_nothing(timeout=0.2))
+
+            # Mobile messages endpoint returns the same admin reply
+            thread_res = await sync_to_async(member_client.get)('/api/mobile/messages/')
+            self.assertEqual(thread_res.status_code, 200)
+            self.assertEqual(len(thread_res.data['messages']), 1)
+            self.assertEqual(thread_res.data['messages'][0]['text'], 'Your deposit is verified!')
+            self.assertFalse(thread_res.data['messages'][0]['is_from_me'])
+
+            await comm_member.disconnect()
+            await comm_other.disconnect()
+
+        async_to_sync(_run)()
+
 
 class FallbackUpdatesPollingTests(TransactionTestCase):
     """Tests for GET /api/mobile/updates/ and GET /api/realtime/updates/."""
@@ -576,3 +648,141 @@ class ChatReadReceiptsAndUnreadCountTests(TransactionTestCase):
             self.member_client.get('/api/notifications/unread-count/').status_code,
             403,
         )
+
+
+class WithdrawalDashboardAndTimezoneTests(TransactionTestCase):
+    """Tests for Problem A: withdrawals at 00:30 and 23:30 Africa/Kampala + on_commit cache/WS."""
+
+    def setUp(self):
+        cache.clear()
+        self.admin = _create_admin(username='admin_wd', email='admin_wd@example.com')
+        self.member, self.profile = _create_member(
+            username='member_wd', first_name='Peter', last_name='Musoke'
+        )
+        self.cycle = SavingsCycle.objects.create(
+            name='December 2026',
+            start_date=date(2026, 12, 1),
+            end_date=date(2026, 12, 31),
+            status='active',
+        )
+        SavingsEntry.objects.create(
+            member=self.profile,
+            cycle=self.cycle,
+            amount=Decimal('100000.00'),
+            date=date(2026, 12, 10),
+            created_by=self.admin,
+        )
+        self.admin_client = APIClient()
+        self.admin_client.credentials(
+            HTTP_AUTHORIZATION=f'Bearer {AccessToken.for_user(self.admin)}'
+        )
+        self.member_client = APIClient()
+        self.member_client.credentials(
+            HTTP_AUTHORIZATION=f'Bearer {AccessToken.for_user(self.member)}'
+        )
+
+    def test_withdrawal_at_0030_and_2330_kampala_appears_on_dashboard_and_invalidates_cache_on_commit(self):
+        from savings.views import get_members_savings_cache_version
+
+        token_member = str(AccessToken.for_user(self.member))
+        # 2026-12-16 21:30 UTC == 2026-12-17 00:30 Africa/Kampala (UTC+3)
+        at_0030_kampala = datetime(2026, 12, 16, 21, 30, tzinfo=dt_timezone.utc)
+        # 2026-12-17 20:30 UTC == 2026-12-17 23:30 Africa/Kampala (UTC+3)
+        at_2330_kampala = datetime(2026, 12, 17, 20, 30, tzinfo=dt_timezone.utc)
+
+        async def _run():
+            comm_member = WebsocketCommunicator(application, f'/ws/realtime/?token={token_member}')
+            self.assertTrue((await comm_member.connect())[0])
+            await comm_member.receive_json_from()
+
+            # 1) Withdrawal at 00:30 Africa/Kampala (previous calendar day in UTC!)
+            with patch('django.utils.timezone.now', return_value=at_0030_kampala):
+                self.assertEqual(timezone.localdate(), date(2026, 12, 17))
+                ver_before = await sync_to_async(get_members_savings_cache_version)()
+
+                res1 = await sync_to_async(self.admin_client.post)(
+                    '/api/savings/withdrawals/',
+                    {
+                        'member': self.profile.id,
+                        'amount': '15000.00',
+                        'date': '2026-12-17',
+                        'reason': 'Early morning cashout',
+                    },
+                    format='json',
+                )
+                self.assertEqual(res1.status_code, 201)
+
+                ver_after = await sync_to_async(get_members_savings_cache_version)()
+                self.assertGreater(ver_after, ver_before)
+
+                # Realtime withdrawal_created + notification_created arrive on member WS
+                evs1 = [
+                    await comm_member.receive_json_from(),
+                    await comm_member.receive_json_from(),
+                ]
+                by_type1 = {e['type']: e for e in evs1}
+                self.assertEqual(set(by_type1.keys()), {'withdrawal_created', 'notification_created'})
+                wd_ev1 = by_type1['withdrawal_created']
+                self.assertEqual(wd_ev1['data']['balance']['total_balance'], 85000.0)
+                self.assertEqual(wd_ev1['data']['balance']['withdrawn_today'], 15000.0)
+
+                dash1 = await sync_to_async(self.member_client.get)('/api/mobile/dashboard/')
+                self.assertEqual(dash1.status_code, 200)
+                self.assertEqual(dash1.data['withdrawn_today'], 15000)
+                self.assertEqual(dash1.data['total_balance'], 85000)
+                self.assertEqual(dash1.data['withdrawals'], 15000)
+
+                tx1 = await sync_to_async(self.member_client.get)('/api/mobile/transactions/')
+                self.assertEqual(tx1.status_code, 200)
+                self.assertEqual(tx1.data['entries'][0]['type'], 'withdrawal')
+                self.assertEqual(tx1.data['entries'][0]['amount'], 15000)
+                self.assertEqual(tx1.data['entries'][0]['date_group'], 'Today')
+
+            # 2) Second withdrawal at 23:30 Africa/Kampala on the same Kampala date
+            with patch('django.utils.timezone.now', return_value=at_2330_kampala):
+                self.assertEqual(timezone.localdate(), date(2026, 12, 17))
+                ver_before_2 = await sync_to_async(get_members_savings_cache_version)()
+
+                res2 = await sync_to_async(self.admin_client.post)(
+                    '/api/savings/withdrawals/',
+                    {
+                        'member': self.profile.id,
+                        'amount': '10000.00',
+                        'date': '2026-12-17',
+                        'reason': 'Late night cashout',
+                    },
+                    format='json',
+                )
+                self.assertEqual(res2.status_code, 201)
+
+                ver_after_2 = await sync_to_async(get_members_savings_cache_version)()
+                self.assertGreater(ver_after_2, ver_before_2)
+
+                evs2 = [
+                    await comm_member.receive_json_from(),
+                    await comm_member.receive_json_from(),
+                ]
+                by_type2 = {e['type']: e for e in evs2}
+                self.assertEqual(set(by_type2.keys()), {'withdrawal_created', 'notification_created'})
+                wd_ev2 = by_type2['withdrawal_created']
+                self.assertEqual(wd_ev2['data']['balance']['total_balance'], 75000.0)
+                self.assertEqual(wd_ev2['data']['balance']['withdrawn_today'], 25000.0)
+
+                dash2 = await sync_to_async(self.member_client.get)('/api/mobile/dashboard/')
+                self.assertEqual(dash2.status_code, 200)
+                self.assertEqual(dash2.data['withdrawn_today'], 25000)
+                self.assertEqual(dash2.data['total_balance'], 75000)
+                self.assertEqual(dash2.data['withdrawals'], 25000)
+
+                tx2 = await sync_to_async(self.member_client.get)('/api/mobile/transactions/')
+                self.assertEqual(tx2.status_code, 200)
+                today_wds = [
+                    e for e in tx2.data['entries']
+                    if e['type'] == 'withdrawal' and e['date_group'] == 'Today'
+                ]
+                self.assertEqual(len(today_wds), 2)
+                self.assertEqual(sum(e['amount'] for e in today_wds), 25000)
+
+            await comm_member.disconnect()
+
+        async_to_sync(_run)()

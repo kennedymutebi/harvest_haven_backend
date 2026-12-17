@@ -112,40 +112,71 @@ def status_caption_for_category(category: TargetCategory) -> str:
     return "secured" if category == TargetCategory.EMERGENCY else "reached"
 
 
-def compute_progress(*, saved_amount: int, target_amount: int) -> float:
-    if target_amount <= 0 or saved_amount <= 0:
+def compute_progress(
+    *, saved_amount: int | Decimal, target_amount: int | Decimal
+) -> float:
+    saved_dec = saved_amount if isinstance(saved_amount, Decimal) else Decimal(str(saved_amount))
+    target_dec = target_amount if isinstance(target_amount, Decimal) else Decimal(str(target_amount))
+    if target_dec <= Decimal("0") or saved_dec <= Decimal("0"):
         return 0.0
-    ratio = min(1.0, saved_amount / target_amount)
-    return round(ratio, 4)
+    ratio = min(Decimal("1"), saved_dec / target_dec)
+    return float(ratio.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+
+
+def allocate_balance_to_targets(
+    *,
+    active_targets: Sequence[TargetRecord],
+    available_balance: Decimal | int,
+) -> Dict[int, Decimal]:
+    """Deterministically allocate available balance across active published targets.
+
+    Rules (Decimal-only):
+    - Priority targets (`is_priority=True`) are funded first, oldest first.
+    - Remaining targets follow in creation order (`created_at`, `target_id`).
+    - Each target receives `min(remaining, target_amount)`; targets beyond the
+      available balance receive `Decimal("0")`.
+    - Drafts and archived targets receive `Decimal("0")`.
+    """
+    avail_dec = (
+        available_balance
+        if isinstance(available_balance, Decimal)
+        else Decimal(str(available_balance))
+    )
+    remaining = max(Decimal("0"), avail_dec)
+    published = [t for t in active_targets if not t.is_draft and not t.is_archived]
+    ordered = sorted(
+        published,
+        key=lambda t: (not t.is_priority, t.created_at, t.target_id),
+    )
+    allocations: Dict[int, Decimal] = {}
+    for t in ordered:
+        need = max(Decimal("0"), Decimal(t.target_amount))
+        allocated = min(remaining, need)
+        remaining -= allocated
+        allocations[t.target_id] = allocated
+    for t in active_targets:
+        allocations.setdefault(t.target_id, Decimal("0"))
+    return allocations
 
 
 def apply_available_balance_cap(
     *,
     active_targets: Sequence[TargetRecord],
-    available_balance: int,
+    available_balance: int | Decimal,
 ) -> Dict[int, Tuple[int, bool]]:
-    """Cap effective saved_amount across active targets against real available balance.
+    """Compute deterministic effective saved_amount per target from available_balance.
 
-    Stored contributions are NEVER mutated. Available balance is allocated
-    deterministically in order (priority targets first, then oldest created_at,
-    then lowest target_id). Any target whose capped saved_amount < stored_saved
-    is flagged `is_underfunded=True`.
-
-    Returns dict[target_id -> (effective_saved_amount, is_underfunded)].
+    Never reads drifting stored contribution sums; `is_underfunded` is always False.
+    Returns dict[target_id -> (effective_saved_amount_ugx, is_underfunded)].
     """
-    remaining = max(0, available_balance)
-    ordered = sorted(
-        active_targets,
-        key=lambda t: (not t.is_priority, t.created_at, t.target_id),
+    decimal_allocs = allocate_balance_to_targets(
+        active_targets=active_targets,
+        available_balance=available_balance,
     )
-    allocations: Dict[int, Tuple[int, bool]] = {}
-    for t in ordered:
-        stored = max(0, t.stored_saved_amount)
-        effective = min(stored, remaining)
-        remaining -= effective
-        is_underfunded = effective < stored
-        allocations[t.target_id] = (effective, is_underfunded)
-    return allocations
+    return {
+        tid: (to_whole_ugx(amount), False)
+        for tid, amount in decimal_allocs.items()
+    }
 
 
 def to_target_view(
@@ -180,7 +211,7 @@ def to_target_view(
 def select_dashboard_primary_target(
     *,
     active_targets: Sequence[TargetRecord],
-    available_balance: int,
+    available_balance: int | Decimal,
 ) -> Tuple[str, float]:
     """Return (target_name, target_progress) for priority (or first active) target.
 
@@ -193,11 +224,11 @@ def select_dashboard_primary_target(
         published,
         key=lambda t: (not t.is_priority, t.created_at, t.target_id),
     )
-    allocations = apply_available_balance_cap(
+    allocations = allocate_balance_to_targets(
         active_targets=ordered, available_balance=available_balance
     )
     primary = ordered[0]
-    effective_saved, _ = allocations[primary.target_id]
+    allocated = allocations[primary.target_id]
     return primary.name, compute_progress(
-        saved_amount=effective_saved, target_amount=primary.target_amount
+        saved_amount=allocated, target_amount=primary.target_amount
     )

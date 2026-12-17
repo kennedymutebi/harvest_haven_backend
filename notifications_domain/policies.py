@@ -173,3 +173,11 @@ def build_admin_reply_notification_content(
         cleaned = cleaned[:117] + "..."
     body = f"Support replied: {cleaned}" if cleaned else "You have a new reply from Harvest Haven support."
     return (NotificationCategory.ALERT, "New Support Reply", body[:BODY_MAX_LENGTH])
+
+
+def build_target_reached_notification_content(
+    *, target_name: str, target_amount: int
+) -> Tuple[NotificationCategory, str, str]:
+    clean_name = _CONTROL_CHAR_RE.sub("", target_name or "").strip() or "Savings Target"
+    body = f"Congratulations! You reached your {clean_name} target of UGX {int(target_amount):,}."
+    return (NotificationCategory.FINANCE, "Target reached", body[:BODY_MAX_LENGTH])

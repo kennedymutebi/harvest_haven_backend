@@ -5,6 +5,7 @@ Zero Django or DRF imports. Does NOT duplicate any core SACCO balance/FIFO/charg
 
 from __future__ import annotations
 
+import calendar
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Iterable, Optional, Tuple
@@ -66,6 +67,28 @@ def validate_date_range(
     if date_from is not None and date_to is not None and date_from > date_to:
         raise InvalidQueryError("'from' date cannot be after 'to' date.")
     return DateRangeFilter(date_from=date_from, date_to=date_to)
+
+
+def month_bounds_for_date(ref_date: date) -> Tuple[date, date]:
+    """Return (first_day, last_day) of ref_date's calendar month."""
+    last_day = calendar.monthrange(ref_date.year, ref_date.month)[1]
+    return date(ref_date.year, ref_date.month, 1), date(ref_date.year, ref_date.month, last_day)
+
+
+def parse_month_string(raw: str) -> Tuple[date, date]:
+    """Parse 'YYYY-MM' into (first_day, last_day) or raise InvalidQueryError."""
+    text = str(raw).strip()
+    parts = text.split("-")
+    if len(parts) != 2 or len(parts[0]) != 4 or len(parts[1]) != 2:
+        raise InvalidQueryError("Invalid 'month'. Expected format YYYY-MM.")
+    try:
+        year = int(parts[0])
+        month = int(parts[1])
+        if month < 1 or month > 12:
+            raise ValueError("month out of range")
+    except ValueError as exc:
+        raise InvalidQueryError("Invalid 'month'. Expected format YYYY-MM.") from exc
+    return month_bounds_for_date(date(year, month, 1))
 
 
 def validate_pagination(

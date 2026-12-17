@@ -14,6 +14,7 @@ from django.db import transaction
 from django.http import Http404
 from drf_spectacular.utils import OpenApiExample, extend_schema
 from rest_framework import status
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
@@ -44,6 +45,10 @@ from auth_domain.use_cases import (
     VerifyResetOtpUseCase,
     WeakPasswordError,
 )
+from authentication.avatar_upload import (
+    InvalidAvatarUploadError,
+    process_avatar_upload,
+)
 from authentication.infrastructure import (
     CacheLoginFailureThrottle,
     DjangoMemberAuthRepository,
@@ -67,6 +72,7 @@ from harvest_haven.schema_serializers import (
     DetailErrorDocSerializer,
     MessageResponseDocSerializer,
     MobileAuthResponseDocSerializer,
+    MobileProfilePhotoUploadDocSerializer,
     MobileProfileResponseDocSerializer,
     MobileTokenRefreshResponseDocSerializer,
     MobileVerifyCodeResponseDocSerializer,
@@ -96,7 +102,10 @@ def _format_auth_response(result: MobileAuthResult) -> dict:
     }
 
 
-def _format_profile_response(profile: MemberProfileRecord) -> dict:
+def _format_profile_response(profile: MemberProfileRecord, request=None) -> dict:
+    avatar_url = profile.avatar_url
+    if avatar_url and request is not None and not avatar_url.startswith(('http://', 'https://')):
+        avatar_url = request.build_absolute_uri(avatar_url)
     return {
         'customer_id': profile.membership_id,
         'full_name': profile.full_name,
@@ -104,7 +113,7 @@ def _format_profile_response(profile: MemberProfileRecord) -> dict:
         'email': profile.email,
         'phone_number': profile.phone_number,
         'avatar_id': profile.avatar_id,
-        'avatar_url': profile.avatar_url,
+        'avatar_url': avatar_url,
         'language': profile.language,
     }
 
@@ -601,7 +610,10 @@ class MobileProfileView(MobileAuthAPIView):
             )
         except MemberNotFoundError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_404_NOT_FOUND)
-        return Response(_format_profile_response(profile), status=status.HTTP_200_OK)
+        return Response(
+            _format_profile_response(profile, request=request),
+            status=status.HTTP_200_OK,
+        )
 
     @extend_schema(
         tags=['Mobile Profile'],
@@ -617,6 +629,10 @@ class MobileProfileView(MobileAuthAPIView):
         ],
     )
     def patch(self, request):
+        uploaded = request.FILES.get('photo') or request.FILES.get('avatar') or request.FILES.get('file')
+        if uploaded is not None:
+            return _handle_profile_photo_upload(request, uploaded)
+
         serializer = MobileProfileUpdateSerializer(data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
 
@@ -642,4 +658,53 @@ class MobileProfileView(MobileAuthAPIView):
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
-        return Response(_format_profile_response(profile), status=status.HTTP_200_OK)
+        return Response(
+            _format_profile_response(profile, request=request),
+            status=status.HTTP_200_OK,
+        )
+
+
+def _handle_profile_photo_upload(request, uploaded_file) -> Response:
+    try:
+        filename, content_file = process_avatar_upload(uploaded_file)
+    except InvalidAvatarUploadError as exc:
+        return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        profile = DjangoMemberAuthRepository().update_profile_photo(
+            request.user.pk,
+            filename=filename,
+            content_file=content_file,
+        )
+    except Exception:
+        logger.exception("Unexpected error saving member profile photo")
+        return Response(
+            {'detail': 'Unable to save profile photo right now.'},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
+
+    return Response(
+        _format_profile_response(profile, request=request),
+        status=status.HTTP_200_OK,
+    )
+
+
+class MobileProfilePhotoView(MobileAuthAPIView):
+    """POST /api/mobile/profile/photo/ — multipart profile photo upload."""
+
+    permission_classes = [IsAuthenticated, IsMemberRole]
+    parser_classes = [MultiPartParser, FormParser]
+
+    @extend_schema(
+        tags=['Mobile Profile'],
+        summary='Upload member profile photo (multipart/form-data)',
+        request={'multipart/form-data': MobileProfilePhotoUploadDocSerializer},
+        responses={200: MobileProfileResponseDocSerializer, 400: DetailErrorDocSerializer},
+    )
+    def post(self, request):
+        uploaded = (
+            request.FILES.get('photo')
+            or request.FILES.get('avatar')
+            or request.FILES.get('file')
+        )
+        return _handle_profile_photo_upload(request, uploaded)

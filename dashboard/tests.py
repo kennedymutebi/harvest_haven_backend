@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone as dt_timezone
 from decimal import Decimal
+from unittest.mock import patch
 
 from django.test import TestCase
 from rest_framework.test import APIClient
@@ -145,6 +146,13 @@ class DashboardAccuracyTests(TestCase):
         )
 
     def test_recent_transactions_includes_both_deposits_and_withdrawals(self):
+        # Past-month deposit in November must NOT leak into December's default recent list
+        SavingsEntry.objects.create(
+            member=self.member1,
+            cycle=self.prev_cycle,
+            amount=Decimal('99000.00'),
+            date=date(2026, 11, 20),
+        )
         self.client.post(
             '/api/savings/',
             {'member': self.member1.id, 'amount': '25000.00', 'date': '2026-12-10', 'send_sms': False},
@@ -156,8 +164,25 @@ class DashboardAccuracyTests(TestCase):
             format='json',
         )
 
-        res = self.client.get('/api/dashboard/transactions/recent/')
+        # 2026-11-30 21:30 UTC == 2026-12-01 00:30 Africa/Kampala -> current month is December!
+        dec1_eat = datetime(2026, 11, 30, 21, 30, tzinfo=dt_timezone.utc)
+        with patch('django.utils.timezone.now', return_value=dec1_eat):
+            res = self.client.get('/api/dashboard/transactions/recent/')
+            sav_res = self.client.get('/api/savings/')
+            wd_res = self.client.get('/api/savings/withdrawals/')
+            nov_res = self.client.get('/api/savings/?from=2026-11-01&to=2026-11-30')
+
         self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.data), 2)
+        self.assertTrue(all(row['date'].startswith('2026-12-') for row in res.data))
+        self.assertEqual(sav_res.status_code, 200)
+        self.assertEqual(len(sav_res.data), 1)
+        self.assertEqual(sav_res.data[0]['date'], '2026-12-10')
+        self.assertEqual(wd_res.status_code, 200)
+        self.assertEqual(len(wd_res.data), 1)
+        self.assertEqual(nov_res.status_code, 200)
+        self.assertEqual(len(nov_res.data), 1)
+        self.assertEqual(nov_res.data[0]['date'], '2026-11-20')
         self.assertEqual(len(res.data), 2)
         self.assertEqual(res.data[0]['type'], 'Withdrawal')
         self.assertEqual(res.data[0]['amount'], 10000.0)

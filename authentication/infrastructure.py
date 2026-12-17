@@ -18,6 +18,8 @@ from django.contrib.auth.hashers import is_password_usable
 from django.contrib.auth.password_validation import validate_password
 from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.files.base import ContentFile
+from django.db import transaction
 from django.utils import timezone
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
@@ -307,16 +309,59 @@ class DjangoMemberAuthRepository:
         avatar_id: Optional[str] = None,
         language: Optional[str] = None,
     ) -> MemberProfileRecord:
-        profile = self._profile_qs().get(user_id=user_id)
-        updated_fields = ['updated_at']
-        if avatar_id is not None:
-            profile.avatar_id = avatar_id
-            updated_fields.append('avatar_id')
-        if language is not None:
-            profile.preferred_language = language
-            updated_fields.append('preferred_language')
-        profile.save(update_fields=updated_fields)
-        return to_member_profile_record(profile.user, profile)
+        with transaction.atomic():
+            profile = self._profile_qs().select_for_update().get(user_id=user_id)
+            updated_fields = ['updated_at']
+            old_picture_name = None
+            storage = profile.profile_picture.storage
+            if avatar_id is not None:
+                profile.avatar_id = avatar_id
+                updated_fields.append('avatar_id')
+                if profile.profile_picture:
+                    old_picture_name = profile.profile_picture.name
+                    profile.profile_picture = None
+                    updated_fields.append('profile_picture')
+            if language is not None:
+                profile.preferred_language = language
+                updated_fields.append('preferred_language')
+            profile.save(update_fields=updated_fields)
+
+            if old_picture_name:
+                def _delete_old(name=old_picture_name, store=storage):
+                    try:
+                        store.delete(name)
+                    except Exception:
+                        logger.warning("Failed to delete old profile photo %s", name)
+                transaction.on_commit(_delete_old)
+
+            return to_member_profile_record(profile.user, profile)
+
+    def update_profile_photo(
+        self,
+        user_id: int,
+        *,
+        filename: str,
+        content_file: ContentFile,
+    ) -> MemberProfileRecord:
+        with transaction.atomic():
+            profile = self._profile_qs().select_for_update().get(user_id=user_id)
+            old_picture_name = (
+                profile.profile_picture.name if profile.profile_picture else None
+            )
+            storage = profile.profile_picture.storage
+            profile.profile_picture.save(filename, content_file, save=False)
+            profile.save(update_fields=['profile_picture', 'updated_at'])
+            new_picture_name = profile.profile_picture.name
+
+            if old_picture_name and old_picture_name != new_picture_name:
+                def _delete_old(name=old_picture_name, store=storage):
+                    try:
+                        store.delete(name)
+                    except Exception:
+                        logger.warning("Failed to delete replaced profile photo %s", name)
+                transaction.on_commit(_delete_old)
+
+            return to_member_profile_record(profile.user, profile)
 
 
 class DjangoOtpResetRepository:

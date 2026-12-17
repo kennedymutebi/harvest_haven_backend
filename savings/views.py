@@ -1,4 +1,6 @@
+from datetime import date as dt_date
 from decimal import Decimal
+from django.utils import timezone
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from .infrastructure import get_balances_for_members
@@ -6,6 +8,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from authentication.permissions import IsAdminRole
+from django.db import transaction
 from django.db.models import Sum, Q
 from django.http import HttpResponse
 from .infrastructure import get_balances_for_members
@@ -31,11 +34,17 @@ from notifications.infrastructure import (
     safe_notify_deposit_recorded,
     safe_notify_withdrawal_recorded,
 )
+from mobile_finance_domain.policies import (
+    InvalidQueryError,
+    month_bounds_for_date,
+    parse_month_string,
+)
 from realtime.events import (
     emit_saving_entry_event,
     emit_saving_event,
     emit_withdrawal_event,
 )
+from targets.infrastructure import safe_reconcile_member_targets
 from .pdf_exports import (
     build_cycle_pdf,
     build_member_statement_pdf,
@@ -61,10 +70,11 @@ def get_members_savings_cache_version() -> int:
 
 
 def invalidate_members_savings_cache() -> None:
-    """Invalidate cached members-with-savings snapshots on both Redis and LocMemCache."""
+    """Invalidate cached members-with-savings and member list snapshots on both Redis and LocMemCache."""
     try:
         if hasattr(cache, 'delete_pattern'):
             cache.delete_pattern('*members_savings_*')
+            cache.delete_pattern('*members_list_*')
     except Exception as e:
         logger.warning(f"Cache pattern invalidation failed: {str(e)}")
     try:
@@ -80,6 +90,40 @@ def invalidate_members_savings_cache() -> None:
 # SAVINGS ENTRIES
 # ============================================
 
+def _resolve_admin_date_range(request, *, has_cycle_filter: bool = False):
+    """Parse ?month= / ?from= / ?to= or default server-side to Africa/Kampala current month."""
+    month_raw = request.query_params.get('month')
+    from_raw = request.query_params.get('from')
+    to_raw = request.query_params.get('to')
+
+    date_from = None
+    date_to = None
+    try:
+        if from_raw and str(from_raw).strip():
+            date_from = dt_date.fromisoformat(str(from_raw).strip())
+        if to_raw and str(to_raw).strip():
+            date_to = dt_date.fromisoformat(str(to_raw).strip())
+        if month_raw and str(month_raw).strip():
+            m_from, m_to = parse_month_string(month_raw)
+            date_from = date_from or m_from
+            date_to = date_to or m_to
+        if date_from and date_to and date_from > date_to:
+            return None, None, Response(
+                {'error': "'from' date cannot be after 'to' date."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+    except (ValueError, InvalidQueryError) as exc:
+        return None, None, Response(
+            {'error': str(exc)},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if date_from is None and date_to is None and not has_cycle_filter:
+        date_from, date_to = month_bounds_for_date(timezone.localdate())
+
+    return date_from, date_to, None
+
+
 class SavingsEntryViewSet(viewsets.ModelViewSet):
     """API for managing savings entries"""
 
@@ -92,7 +136,7 @@ class SavingsEntryViewSet(viewsets.ModelViewSet):
         return SavingsEntrySerializer
 
     def list(self, request, *args, **kwargs):
-        """GET /api/savings/"""
+        """GET /api/savings/ — defaults server-side to current Africa/Kampala month."""
         queryset = self.get_queryset()
 
         member_id = request.query_params.get('member')
@@ -102,6 +146,16 @@ class SavingsEntryViewSet(viewsets.ModelViewSet):
         cycle_id = request.query_params.get('cycle')
         if cycle_id:
             queryset = queryset.filter(cycle_id=cycle_id)
+
+        date_from, date_to, err = _resolve_admin_date_range(
+            request, has_cycle_filter=bool(cycle_id)
+        )
+        if err is not None:
+            return err
+        if date_from is not None:
+            queryset = queryset.filter(date__gte=date_from)
+        if date_to is not None:
+            queryset = queryset.filter(date__lte=date_to)
 
         serializer = self.get_serializer(queryset, many=True)
         return Response(serializer.data)
@@ -145,6 +199,7 @@ class SavingsEntryViewSet(viewsets.ModelViewSet):
             amount=entry.amount,
             entry_date=entry.date,
         )
+        safe_reconcile_member_targets(entry.member_id)
         emit_saving_entry_event('created', entry)
 
         return Response(
@@ -177,6 +232,7 @@ class SavingsEntryViewSet(viewsets.ModelViewSet):
         except Exception as e:
             logger.error(f"SMS update notification failed: {str(e)}")
 
+        safe_reconcile_member_targets(entry.member_id)
         emit_saving_entry_event('updated', entry)
 
         return Response(SavingsEntrySerializer(entry).data)
@@ -215,6 +271,7 @@ class SavingsEntryViewSet(viewsets.ModelViewSet):
         # Invalidate cache on delete too.
         invalidate_members_savings_cache()
 
+        safe_reconcile_member_targets(entry_meta['member_profile_id'])
         emit_saving_event('deleted', **entry_meta)
 
         return Response(status=status.HTTP_204_NO_CONTENT)
@@ -249,6 +306,7 @@ class LateSavingsEntryView(APIView):
             amount=entry.amount,
             entry_date=entry.date,
         )
+        safe_reconcile_member_targets(entry.member_id)
         emit_saving_entry_event('created', entry)
 
         return Response(SavingsEntrySerializer(entry).data, status=status.HTTP_201_CREATED)
@@ -483,7 +541,7 @@ class WithdrawalViewSet(viewsets.ModelViewSet):
         return WithdrawalSerializer
 
     def list(self, request, *args, **kwargs):
-        """GET /api/savings/withdrawals/"""
+        """GET /api/savings/withdrawals/ — defaults server-side to current Africa/Kampala month."""
         queryset = self.get_queryset()
 
         member_id = request.query_params.get('member')
@@ -494,6 +552,16 @@ class WithdrawalViewSet(viewsets.ModelViewSet):
         if cycle_id:
             queryset = queryset.filter(cycle_id=cycle_id)
 
+        date_from, date_to, err = _resolve_admin_date_range(
+            request, has_cycle_filter=bool(cycle_id)
+        )
+        if err is not None:
+            return err
+        if date_from is not None:
+            queryset = queryset.filter(date__gte=date_from)
+        if date_to is not None:
+            queryset = queryset.filter(date__lte=date_to)
+
         serializer = WithdrawalSerializer(queryset, many=True)
         return Response(serializer.data)
 
@@ -501,16 +569,17 @@ class WithdrawalViewSet(viewsets.ModelViewSet):
         """POST /api/savings/withdrawals/"""
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        withdrawal = serializer.save(created_by=request.user)
-
-        invalidate_members_savings_cache()
+        with transaction.atomic():
+            withdrawal = serializer.save(created_by=request.user)
+            transaction.on_commit(invalidate_members_savings_cache)
+            emit_withdrawal_event(withdrawal)
 
         safe_notify_withdrawal_recorded(
             member_profile_id=withdrawal.member_id,
             amount=withdrawal.amount,
             entry_date=withdrawal.date,
         )
-        emit_withdrawal_event(withdrawal)
+        safe_reconcile_member_targets(withdrawal.member_id)
 
         return Response(
             WithdrawalSerializer(withdrawal).data,
@@ -646,9 +715,31 @@ class MemberSavingsDetailView(APIView):
         # was withdrawn.
         profit_line = get_member_profit_for_cycle(member.id, active_cycle)
 
-        entries = SavingsEntry.objects.filter(
-            member=member, cycle=active_cycle
-        ).order_by('-date', '-created_at')
+        date_from, date_to, err = _resolve_admin_date_range(request)
+        if err is not None:
+            return err
+
+        has_explicit_range = any(
+            request.query_params.get(k) for k in ('from', 'to', 'month')
+        )
+        entries_qs = SavingsEntry.objects.filter(member=member)
+        withdrawals_qs = Withdrawal.objects.filter(member=member)
+        if has_explicit_range:
+            if date_from is not None:
+                entries_qs = entries_qs.filter(date__gte=date_from)
+                withdrawals_qs = withdrawals_qs.filter(date__gte=date_from)
+            if date_to is not None:
+                entries_qs = entries_qs.filter(date__lte=date_to)
+                withdrawals_qs = withdrawals_qs.filter(date__lte=date_to)
+        else:
+            entries_qs = entries_qs.filter(
+                cycle=active_cycle, date__gte=date_from, date__lte=date_to
+            )
+            withdrawals_qs = withdrawals_qs.filter(
+                cycle=active_cycle, date__gte=date_from, date__lte=date_to
+            )
+
+        entries = entries_qs.order_by('-date', '-created_at')
 
         total_lifetime = SavingsEntry.objects.filter(
             member=member
@@ -672,7 +763,7 @@ class MemberSavingsDetailView(APIView):
             'date': w.date.strftime('%b %d, %Y'),
             'amount': float(w.amount),
             'reason': w.reason
-        } for w in Withdrawal.objects.filter(member=member, cycle=active_cycle).order_by('-date', '-created_at')]
+        } for w in withdrawals_qs.order_by('-date', '-created_at')]
 
         return Response({
             'member': {

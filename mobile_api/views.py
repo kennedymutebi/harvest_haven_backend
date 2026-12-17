@@ -31,7 +31,11 @@ from harvest_haven.schema_serializers import (
     MobileTransactionsResponseDocSerializer,
 )
 from mobile_api.infrastructure import DjangoMemberFinanceReadRepository
-from mobile_finance_domain.policies import InvalidQueryError
+from mobile_finance_domain.policies import (
+    InvalidQueryError,
+    month_bounds_for_date,
+    parse_month_string,
+)
 from mobile_finance_domain.use_cases import (
     GetMemberAnalyticsUseCase,
     GetMemberDashboardUseCase,
@@ -51,6 +55,28 @@ def _parse_iso_date(raw: Optional[str], field_name: str) -> Optional[date]:
         raise InvalidQueryError(
             f"Invalid '{field_name}' date. Expected ISO format YYYY-MM-DD."
         ) from exc
+
+
+def _resolve_date_range_with_current_month_default(
+    request, *, has_cycle_filter: bool = False
+) -> tuple[Optional[date], Optional[date]]:
+    """Resolve explicit ?month= / ?from= / ?to= or enforce Africa/Kampala current month."""
+    month_raw = request.query_params.get('month')
+    date_from = _parse_iso_date(request.query_params.get('from'), 'from')
+    date_to = _parse_iso_date(request.query_params.get('to'), 'to')
+
+    if month_raw is not None and str(month_raw).strip():
+        m_from, m_to = parse_month_string(month_raw)
+        if date_from is None:
+            date_from = m_from
+        if date_to is None:
+            date_to = m_to
+        return date_from, date_to
+
+    if date_from is None and date_to is None and not has_cycle_filter:
+        return month_bounds_for_date(timezone.localdate())
+
+    return date_from, date_to
 
 
 def _parse_int(raw: Optional[str], field_name: str, *, default: Optional[int]) -> Optional[int]:
@@ -189,11 +215,12 @@ class _MobileLedgerBaseView(_MemberFinanceBaseView):
 
     def get(self, request):
         try:
-            date_from = _parse_iso_date(request.query_params.get('from'), 'from')
-            date_to = _parse_iso_date(request.query_params.get('to'), 'to')
             cycle_id = _parse_int(request.query_params.get('cycle_id'), 'cycle_id', default=None)
             if cycle_id is not None and cycle_id < 1:
                 raise InvalidQueryError("Invalid 'cycle_id'. Must be positive.")
+            date_from, date_to = _resolve_date_range_with_current_month_default(
+                request, has_cycle_filter=(cycle_id is not None)
+            )
             page = _parse_int(request.query_params.get('page'), 'page', default=1)
             page_size = _parse_int(request.query_params.get('page_size'), 'page_size', default=50)
 
@@ -240,6 +267,7 @@ class MobileSavingsLedgerView(_MobileLedgerBaseView):
         tags=['Mobile Finance'],
         summary='Member paginated savings deposits ledger',
         parameters=[
+            OpenApiParameter('month', OpenApiTypes.STR, description='Month filter (YYYY-MM). Defaults to current Africa/Kampala month.'),
             OpenApiParameter('from', OpenApiTypes.DATE, description='Start date (YYYY-MM-DD).'),
             OpenApiParameter('to', OpenApiTypes.DATE, description='End date (YYYY-MM-DD).'),
             OpenApiParameter('cycle_id', OpenApiTypes.INT, description='Filter by savings cycle ID.'),
@@ -261,6 +289,7 @@ class MobileWithdrawalsLedgerView(_MobileLedgerBaseView):
         tags=['Mobile Finance'],
         summary='Member paginated withdrawals ledger',
         parameters=[
+            OpenApiParameter('month', OpenApiTypes.STR, description='Month filter (YYYY-MM). Defaults to current Africa/Kampala month.'),
             OpenApiParameter('from', OpenApiTypes.DATE, description='Start date (YYYY-MM-DD).'),
             OpenApiParameter('to', OpenApiTypes.DATE, description='End date (YYYY-MM-DD).'),
             OpenApiParameter('cycle_id', OpenApiTypes.INT, description='Filter by savings cycle ID.'),
@@ -281,6 +310,7 @@ class MobileTransactionsView(_MemberFinanceBaseView):
         summary='Member unified deposits and withdrawals transactions feed',
         parameters=[
             OpenApiParameter('type', OpenApiTypes.STR, enum=['deposit', 'withdrawal'], description='Optional transaction type filter.'),
+            OpenApiParameter('month', OpenApiTypes.STR, description='Month filter (YYYY-MM). Defaults to current Africa/Kampala month.'),
             OpenApiParameter('from', OpenApiTypes.DATE, description='Start date (YYYY-MM-DD).'),
             OpenApiParameter('to', OpenApiTypes.DATE, description='End date (YYYY-MM-DD).'),
             OpenApiParameter('page', OpenApiTypes.INT, description='Page number (default 1).'),
@@ -291,8 +321,7 @@ class MobileTransactionsView(_MemberFinanceBaseView):
     def get(self, request):
         try:
             tx_type = request.query_params.get('type')
-            date_from = _parse_iso_date(request.query_params.get('from'), 'from')
-            date_to = _parse_iso_date(request.query_params.get('to'), 'to')
+            date_from, date_to = _resolve_date_range_with_current_month_default(request)
             page = _parse_int(request.query_params.get('page'), 'page', default=1)
             page_size = _parse_int(request.query_params.get('page_size'), 'page_size', default=50)
 

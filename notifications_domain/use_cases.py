@@ -24,6 +24,7 @@ from .policies import (
     build_admin_reply_notification_content,
     build_deposit_notification_content,
     build_password_changed_notification_content,
+    build_target_reached_notification_content,
     build_withdrawal_notification_content,
     format_notification_date_label,
     validate_admin_send_input,
@@ -272,6 +273,26 @@ class CreateAdminReplyNotificationUseCase:
     def execute(self, *, member_profile_id: int, reply_preview: str) -> NotificationRecord:
         category, title, body = build_admin_reply_notification_content(
             reply_preview=reply_preview
+        )
+        return self._repo.create_system_notification(
+            member_profile_id=member_profile_id,
+            category=category,
+            title=title,
+            body=body,
+        )
+
+
+class CreateTargetReachedNotificationUseCase:
+    """Auto-create a one-time 'finance' notification when a savings target reaches 100%."""
+
+    def __init__(self, repo: NotificationRepository):
+        self._repo = repo
+
+    def execute(
+        self, *, member_profile_id: int, target_name: str, target_amount: int
+    ) -> NotificationRecord:
+        category, title, body = build_target_reached_notification_content(
+            target_name=target_name, target_amount=target_amount
         )
         return self._repo.create_system_notification(
             member_profile_id=member_profile_id,

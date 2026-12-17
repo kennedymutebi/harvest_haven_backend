@@ -24,6 +24,7 @@ from notifications_domain.use_cases import (
     CreateAdminReplyNotificationUseCase,
     CreateDepositNotificationUseCase,
     CreatePasswordChangedNotificationUseCase,
+    CreateTargetReachedNotificationUseCase,
     CreateWithdrawalNotificationUseCase,
 )
 from notifications_domain.policies import format_notification_date_label
@@ -304,5 +305,23 @@ def safe_notify_admin_reply(*, member_profile_id: int, reply_preview: str) -> No
     except Exception:
         logger.exception(
             "Failed to create auto-notification for admin reply (member_profile_id=%s)",
+            member_profile_id,
+        )
+
+
+def safe_notify_target_reached(
+    *, member_profile_id: int, target_name: str, target_amount: int
+) -> None:
+    """Create one-time 'Target reached' notification inside its own savepoint."""
+    try:
+        with transaction.atomic():
+            CreateTargetReachedNotificationUseCase(DjangoNotificationRepository()).execute(
+                member_profile_id=member_profile_id,
+                target_name=target_name,
+                target_amount=target_amount,
+            )
+    except Exception:
+        logger.exception(
+            "Failed to create target-reached notification (member_profile_id=%s)",
             member_profile_id,
         )
